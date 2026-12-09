@@ -1,7 +1,8 @@
 import * as Firebird from 'node-firebird';
 import { entityKind } from 'drizzle-orm/entity';
 import { NoopLogger, type Logger } from 'drizzle-orm/logger';
-import { PgPreparedQuery, PgSession, PgTransaction } from 'drizzle-orm/pg-core';
+import { PgPreparedQuery, PgSession, PgTransaction, type PgInsertBuilder, type PgTable } from 'drizzle-orm/pg-core';
+import { FirebirdInsertBuilder } from './insert.js';
 import type {
 	PgQueryResultHKT,
 	PgTransactionConfig,
@@ -57,17 +58,11 @@ function isPool(client: unknown): client is Firebird.ConnectionPool {
 function normalizeRows(result: Firebird.QueryResult<any>, arrayMode: boolean): any[] {
 	const { rows } = result;
 	if (rows === undefined || rows === null) return [];
-	if (result.recordCounts && result.affectedRows === 0 && result.fields.length > 0) {
-		// DML returning nothing (Firebird 3/4 singleton RETURNING)
-		const first = Array.isArray(rows) ? rows[0] : rows;
-		const isSingletonNullRow = arrayMode ? Array.isArray(rows) && !Array.isArray(first) : !Array.isArray(rows);
-		if (isSingletonNullRow) return [];
-	}
-	if (arrayMode) {
-		if (!Array.isArray(rows)) return [rows];
-		return rows.length > 0 && !Array.isArray(rows[0]) ? [rows] : rows;
-	}
-	return Array.isArray(rows) ? rows : [rows];
+	// A singleton (Firebird 3/4 RETURNING, or a MERGE ... RETURNING) arrives as the
+	// row itself instead of a list of rows; when nothing changed it is all NULLs.
+	const isSingleton = arrayMode ? !Array.isArray(rows) || (rows.length > 0 && !Array.isArray(rows[0])) : !Array.isArray(rows);
+	if (!isSingleton) return rows as any[];
+	return result.affectedRows === 0 ? [] : [rows];
 }
 
 /** Lazily runs `work` on a connection: the pool is asked for one only when needed. */
@@ -296,6 +291,11 @@ export class FirebirdTransaction<
 	TSchema extends TablesRelationalConfig,
 > extends PgTransaction<FirebirdQueryResultHKT, TFullSchema, TSchema> {
 	static override readonly [entityKind]: string = 'FirebirdTransaction';
+
+	override insert<TTable extends PgTable>(table: TTable): PgInsertBuilder<TTable, FirebirdQueryResultHKT> {
+		const self = this as unknown as { session: unknown; dialect: unknown };
+		return new FirebirdInsertBuilder(table, self.session as any, self.dialect as any) as any;
+	}
 
 	override async setTransaction(): Promise<void> {
 		throw new Error('drizzle-firebird: pass isolation options to db.transaction(fn, config) instead of setTransaction()');

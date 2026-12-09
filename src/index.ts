@@ -12,6 +12,9 @@ export type {
 } from './session.js';
 export { blob, date, time, timestamp } from './columns.js';
 export { containing, ilike, notIlike, startingWith } from './expressions.js';
+export { excluded, FirebirdInsertBase, FirebirdInsertBuilder } from './insert.js';
+export type { FirebirdUpsertConfig } from './insert.js';
+export { firebirdCastType } from './dialect.js';
 
 // Schema building blocks that work unchanged on Firebird.
 export {

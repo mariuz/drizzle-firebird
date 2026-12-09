@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { and, eq, gt, sql } from 'drizzle-orm';
-import { drizzle, firebirdTable, integer, varchar, timestamp } from '../src/index.js';
+import { drizzle, excluded, firebirdCastType, firebirdTable, integer, json, numeric, primaryKey, real, text, varchar, timestamp } from '../src/index.js';
 
 const users = firebirdTable('users', {
 	id: integer('id').primaryKey(),
@@ -71,12 +71,93 @@ describe('SQL generation', () => {
 	});
 
 	it('rejects unsupported statements', () => {
-		expect(() => db.insert(users).values({ id: 1, name: 'A' }).onConflictDoNothing().toSQL()).toThrow(/ON CONFLICT/);
 		expect(() => db.update(users).set({ name: 'x' }).from(users).toSQL()).toThrow(/FROM/);
 	});
 
 	it('quotes sql.identifier and aliases', () => {
 		const q = db.select({ n: sql<number>`count(*)`.as('total') }).from(users).toSQL();
 		expect(q.sql).toBe('select count(*) as "TOTAL" from "USERS"');
+	});
+});
+
+describe('upserts (MERGE)', () => {
+	it('builds MERGE for onConflictDoUpdate with excluded and returning', () => {
+		const q = db
+			.insert(users)
+			.values({ id: 1, name: 'Ann' })
+			.onConflictDoUpdate({ target: users.id, set: { name: excluded(users.name) } })
+			.returning({ id: users.id })
+			.toSQL();
+		expect(q.sql).toBe(
+			'merge into "USERS" using (select cast(? as integer) as "ID", cast(? as varchar(50)) as "NAME" from rdb$database) as "EXCLUDED"'
+				+ ' on ("USERS"."ID" = "EXCLUDED"."ID")'
+				+ ' when matched then update set "NAME" = "EXCLUDED"."NAME"'
+				+ ' when not matched then insert ("ID", "NAME") values ("EXCLUDED"."ID", "EXCLUDED"."NAME")'
+				+ ' returning "USERS"."ID"',
+		);
+		expect(q.params).toEqual([1, 'Ann']);
+	});
+
+	it('defaults the target to the primary key and adds setWhere / targetWhere', () => {
+		const q = db
+			.insert(users)
+			.values({ id: 1, name: 'Ann' })
+			.onConflictDoUpdate({
+				target: users.id,
+				set: { city: 'Cluj' },
+				setWhere: sql`${users.city} is null`,
+				targetWhere: sql`${users.id} > 0`,
+			})
+			.toSQL().sql;
+		expect(q).toContain('on ("USERS"."ID" = "EXCLUDED"."ID" and ("USERS"."ID" > 0))');
+		expect(q).toContain('when matched and ("USERS"."CITY" is null) then update set "CITY" = ?');
+
+		expect(db.insert(users).values({ id: 1, name: 'Ann' }).onConflictDoNothing().toSQL().sql).toBe(
+			'merge into "USERS" using (select cast(? as integer) as "ID", cast(? as varchar(50)) as "NAME" from rdb$database) as "EXCLUDED"'
+				+ ' on ("USERS"."ID" = "EXCLUDED"."ID")'
+				+ ' when not matched then insert ("ID", "NAME") values ("EXCLUDED"."ID", "EXCLUDED"."NAME")',
+		);
+	});
+
+	it('uses a table-level composite primary key', () => {
+		const members = firebirdTable('members', { a: integer('a'), b: integer('b') }, (t) => [primaryKey({ columns: [t.a, t.b] })]);
+		expect(db.insert(members).values({ a: 1, b: 2 }).onConflictDoNothing().toSQL().sql).toContain(
+			'on ("MEMBERS"."A" = "EXCLUDED"."A" and "MEMBERS"."B" = "EXCLUDED"."B")',
+		);
+	});
+
+	it('splits multi-row upserts into one MERGE per row', () => {
+		const q = db.insert(users).values([{ id: 1, name: 'A' }, { id: 2, name: 'B' }]).onConflictDoNothing().toSQL();
+		expect(q.sql.split(';\n')).toHaveLength(2);
+		expect(q.params).toEqual([1, 'A', 2, 'B']);
+	});
+
+	it('reports missing targets clearly', () => {
+		const logs = firebirdTable('logs', { msg: varchar('msg', { length: 10 }) });
+		expect(() => db.insert(logs).values({ msg: 'x' }).onConflictDoNothing().toSQL()).toThrow(/no primary key/);
+		expect(() =>
+			db.insert(users).values({ name: 'no id' } as any).onConflictDoUpdate({ target: users.id, set: { name: 'x' } }).toSQL(),
+		).toThrow(/"id" must have a value/);
+	});
+
+	it('maps column types to Firebird CAST types', () => {
+		const t = firebirdTable('t', {
+			a: text('a'),
+			b: json('b'),
+			c: varchar('c'),
+			d: real('d'),
+			e: numeric('e'),
+			f: numeric('f', { precision: 10, scale: 2 }),
+			g: timestamp('g'),
+		});
+		expect([t.a, t.b, t.c, t.d, t.e, t.f, t.g].map(firebirdCastType)).toEqual([
+			'blob sub_type text',
+			'blob sub_type text',
+			'varchar(8191)',
+			'float',
+			'numeric(18, 6)',
+			'numeric(10, 2)',
+			'timestamp',
+		]);
 	});
 });

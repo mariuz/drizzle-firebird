@@ -1,7 +1,8 @@
 import * as Firebird from 'node-firebird';
 import { entityKind } from 'drizzle-orm/entity';
 import { DefaultLogger, type Logger } from 'drizzle-orm/logger';
-import { PgDatabase } from 'drizzle-orm/pg-core';
+import { PgDatabase, type PgInsertBuilder, type PgTable } from 'drizzle-orm/pg-core';
+import { FirebirdInsertBuilder } from './insert.js';
 import type { Casing } from 'drizzle-orm/utils';
 import { FirebirdDialect, type FirebirdIdentifierCase } from './dialect.js';
 import {
@@ -26,6 +27,11 @@ export class FirebirdDatabase extends PgDatabase<FirebirdQueryResultHKT> {
 	 * Run `transaction` in a Firebird transaction: committed when it resolves, rolled back when it throws.
 	 * `config` takes drizzle's isolationLevel/accessMode plus node-firebird's TransactionOptions (wait, waitTimeout, …).
 	 */
+	override insert<TTable extends PgTable>(table: TTable): PgInsertBuilder<TTable, FirebirdQueryResultHKT> {
+		const self = this as unknown as { session: unknown; dialect: unknown };
+		return new FirebirdInsertBuilder(table, self.session as any, self.dialect as any) as any;
+	}
+
 	override transaction<T>(
 		transaction: (tx: FirebirdTransaction<Record<string, never>, Record<string, never>>) => Promise<T>,
 		config?: FirebirdTransactionConfig,

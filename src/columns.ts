@@ -24,6 +24,14 @@ function formatTime(d: Date): string {
 	return trimFraction(`${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(ms, 3)}`);
 }
 
+function formatUtcDate(d: Date): string {
+	return `${pad(d.getUTCFullYear(), 4)}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+}
+
+function formatUtcTime(d: Date): string {
+	return trimFraction(`${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}.${pad(d.getUTCMilliseconds(), 3)}`);
+}
+
 /** Parse a Firebird wall-time string ('YYYY-MM-DD[ HH:MM:SS[.ffff]]') as local time. */
 function parseLocal(value: string): Date {
 	const m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?$/.exec(value.trim());
@@ -56,11 +64,40 @@ const timestampAsString = customType<{ data: string; driverData: Date | string }
 	fromDriver: (value) => (typeof value === 'string' ? trimFraction(value) : `${formatDate(value)} ${formatTime(value)}`),
 });
 
-/** TIMESTAMP. `mode: 'date'` (default) maps to `Date`, `mode: 'string'` to `'YYYY-MM-DD HH:MM:SS[.fff]'`. */
-export function timestamp(name?: string, config?: { mode?: 'date' }): ReturnType<typeof timestampAsDate>;
-export function timestamp(name: string | undefined, config: { mode: 'string' }): ReturnType<typeof timestampAsString>;
-export function timestamp(name?: string, config?: { mode?: TemporalMode }): any {
-	const builder: (...args: ColumnArgs) => unknown = config?.mode === 'string' ? timestampAsString : timestampAsDate;
+const timestampTzAsDate = customType<{ data: Date; driverData: Date | string }>({
+	dataType: () => 'timestamp with time zone',
+	toDriver: (value) => value,
+	fromDriver: (value) => (value instanceof Date ? value : new Date(value)),
+});
+
+const timestampTzAsString = customType<{ data: string; driverData: Date | string }>({
+	dataType: () => 'timestamp with time zone',
+	toDriver: (value) => value,
+	fromDriver: (value) => (typeof value === 'string' ? value : `${formatUtcDate(value)} ${formatUtcTime(value)} UTC`),
+});
+
+interface TimestampConfig<TMode extends TemporalMode> {
+	mode?: TMode;
+	/** TIMESTAMP WITH TIME ZONE (Firebird 4+). */
+	withTimezone?: boolean;
+}
+
+/**
+ * TIMESTAMP. `mode: 'date'` (default) maps to `Date`, `mode: 'string'` to
+ * `'YYYY-MM-DD HH:MM:SS[.fff]'` (local wall time).
+ *
+ * With `withTimezone: true` (Firebird 4+) the column is TIMESTAMP WITH TIME
+ * ZONE: `Date` values are exact instants, string mode reads
+ * `'YYYY-MM-DD HH:MM:SS[.fff] UTC'` and accepts any Firebird zone literal
+ * such as `'2026-01-02 03:04:05 Europe/Bucharest'` or `'… +02:00'`.
+ */
+export function timestamp(name?: string, config?: TimestampConfig<'date'>): ReturnType<typeof timestampAsDate>;
+export function timestamp(name: string | undefined, config: TimestampConfig<'string'> & { mode: 'string' }): ReturnType<typeof timestampAsString>;
+export function timestamp(name?: string, config?: TimestampConfig<TemporalMode>): any {
+	const asString = config?.mode === 'string';
+	const builder: (...args: ColumnArgs) => unknown = config?.withTimezone
+		? asString ? timestampTzAsString : timestampTzAsDate
+		: asString ? timestampAsString : timestampAsDate;
 	return name === undefined ? builder() : builder(name);
 }
 
@@ -90,9 +127,20 @@ const timeAsString = customType<{ data: string; driverData: Date | string }>({
 	fromDriver: (value) => (typeof value === 'string' ? trimFraction(value) : formatTime(value)),
 });
 
-/** TIME, as `'HH:MM:SS[.fff]'`. */
-export function time(name?: string) {
-	return name === undefined ? timeAsString() : timeAsString(name);
+const timeTzAsString = customType<{ data: string; driverData: Date | string }>({
+	dataType: () => 'time with time zone',
+	toDriver: (value) => value,
+	fromDriver: (value) => (typeof value === 'string' ? value : `${formatUtcTime(value)} UTC`),
+});
+
+/**
+ * TIME, as `'HH:MM:SS[.fff]'`. With `withTimezone: true` (Firebird 4+) it is
+ * TIME WITH TIME ZONE, read as `'HH:MM:SS[.fff] UTC'`; write any Firebird
+ * zone literal (`'10:00 +02:00'`, `'10:00 Europe/Bucharest'`).
+ */
+export function time(name?: string, config?: { withTimezone?: boolean }) {
+	const builder = config?.withTimezone ? timeTzAsString : timeAsString;
+	return name === undefined ? builder() : builder(name);
 }
 
 const blobBinary = customType<{ data: Buffer; driverData: Buffer }>({
@@ -104,4 +152,70 @@ const blobBinary = customType<{ data: Buffer; driverData: Buffer }>({
 /** BLOB SUB_TYPE BINARY, as a `Buffer`. Use `text()` for BLOB SUB_TYPE TEXT. */
 export function blob(name?: string) {
 	return name === undefined ? blobBinary() : blobBinary(name);
+}
+
+const int128AsBigint = customType<{ data: bigint; driverData: number | string | bigint }>({
+	dataType: () => 'int128',
+	toDriver: (value) => value,
+	fromDriver: (value) => BigInt(value),
+});
+
+const int128AsString = customType<{ data: string; driverData: number | string | bigint }>({
+	dataType: () => 'int128',
+	toDriver: (value) => value,
+	fromDriver: (value) => String(value),
+});
+
+/** INT128 (Firebird 4+), exact: `bigint` (default) or a decimal `string`. */
+export function int128(name?: string, config?: { mode?: 'bigint' }): ReturnType<typeof int128AsBigint>;
+export function int128(name: string | undefined, config: { mode: 'string' }): ReturnType<typeof int128AsString>;
+export function int128(name?: string, config?: { mode?: 'bigint' | 'string' }): any {
+	const builder: (...args: ColumnArgs) => unknown = config?.mode === 'string' ? int128AsString : int128AsBigint;
+	return name === undefined ? builder() : builder(name);
+}
+
+const decfloat16 = customType<{ data: string; driverData: number | string }>({
+	dataType: () => 'decfloat(16)',
+	toDriver: (value) => value,
+	fromDriver: (value) => String(value),
+});
+
+const decfloat34 = customType<{ data: string; driverData: number | string }>({
+	dataType: () => 'decfloat(34)',
+	toDriver: (value) => value,
+	fromDriver: (value) => String(value),
+});
+
+/** DECFLOAT(16 | 34) (Firebird 4+), as an exact decimal `string`. Default precision 34. */
+export function decfloat(name?: string, config?: { precision?: 16 | 34 }) {
+	const builder = config?.precision === 16 ? decfloat16 : decfloat34;
+	return name === undefined ? builder() : builder(name);
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i;
+
+function uuidToBuffer(value: string): Buffer {
+	if (!UUID_PATTERN.test(value)) throw new TypeError(`drizzle-firebird: invalid UUID "${value}"`);
+	return Buffer.from(value.replace(/-/g, ''), 'hex');
+}
+
+function bufferToUuid(value: Buffer | string): string {
+	const hex = (Buffer.isBuffer(value) ? value : Buffer.from(value, 'latin1')).toString('hex');
+	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+const uuidBinary = customType<{ data: string; driverData: Buffer | string }>({
+	dataType: () => 'char(16) character set octets',
+	toDriver: uuidToBuffer,
+	fromDriver: bufferToUuid,
+});
+
+/**
+ * UUID stored the Firebird way, as CHAR(16) CHARACTER SET OCTETS (works with
+ * GEN_UUID(), UUID_TO_CHAR() and CHAR_TO_UUID()), used in JS as the usual
+ * lower-case string. Generate values with `.$defaultFn(() => crypto.randomUUID())`
+ * or `.default(sql\`gen_uuid()\`)`.
+ */
+export function uuid(name?: string) {
+	return name === undefined ? uuidBinary() : uuidBinary(name);
 }

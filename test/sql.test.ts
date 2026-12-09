@@ -1,6 +1,23 @@
 import { describe, expect, it } from 'vitest';
 import { and, eq, gt, sql } from 'drizzle-orm';
-import { drizzle, excluded, firebirdCastType, firebirdTable, integer, json, numeric, primaryKey, real, text, varchar, timestamp } from '../src/index.js';
+import {
+	decfloat,
+	drizzle,
+	excluded,
+	firebirdCastType,
+	firebirdTable,
+	int128,
+	integer,
+	json,
+	numeric,
+	primaryKey,
+	real,
+	text,
+	time,
+	timestamp,
+	uuid,
+	varchar,
+} from '../src/index.js';
 
 const users = firebirdTable('users', {
 	id: integer('id').primaryKey(),
@@ -149,8 +166,13 @@ describe('upserts (MERGE)', () => {
 			e: numeric('e'),
 			f: numeric('f', { precision: 10, scale: 2 }),
 			g: timestamp('g'),
+			h: uuid('h'),
+			i: int128('i'),
+			j: decfloat('j', { precision: 16 }),
+			k: timestamp('k', { withTimezone: true }),
+			l: time('l', { withTimezone: true }),
 		});
-		expect([t.a, t.b, t.c, t.d, t.e, t.f, t.g].map(firebirdCastType)).toEqual([
+		expect([t.a, t.b, t.c, t.d, t.e, t.f, t.g, t.h, t.i, t.j, t.k, t.l].map(firebirdCastType)).toEqual([
 			'blob sub_type text',
 			'blob sub_type text',
 			'varchar(8191)',
@@ -158,6 +180,11 @@ describe('upserts (MERGE)', () => {
 			'numeric(18, 6)',
 			'numeric(10, 2)',
 			'timestamp',
+			'char(16) character set octets',
+			'int128',
+			'decfloat(16)',
+			'timestamp with time zone',
+			'time with time zone',
 		]);
 	});
 });

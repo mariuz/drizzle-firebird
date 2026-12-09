@@ -10,7 +10,7 @@ export type {
 	FirebirdQueryResultHKT,
 	FirebirdTransactionConfig,
 } from './session.js';
-export { blob, date, time, timestamp } from './columns.js';
+export { blob, date, decfloat, int128, time, timestamp, uuid } from './columns.js';
 export { containing, ilike, notIlike, startingWith } from './expressions.js';
 export { excluded, FirebirdInsertBase, FirebirdInsertBuilder } from './insert.js';
 export type { FirebirdUpsertConfig } from './insert.js';

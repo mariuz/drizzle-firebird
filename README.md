@@ -73,8 +73,15 @@ Tables are declared with `firebirdTable`. Column builders are drizzle's pg-core 
 | `date(name, { mode: 'string' \| 'date' })` | DATE | `'YYYY-MM-DD'` / `Date` |
 | `time` | TIME | `'HH:MM:SS[.fff]'` |
 | `blob` | BLOB SUB_TYPE BINARY | `Buffer` |
+| `uuid` | CHAR(16) CHARACTER SET OCTETS | `string` (`'xxxxxxxx-xxxx-…'`) |
+| `int128(name, { mode: 'bigint' \| 'string' })` | INT128 (Firebird 4+) | `bigint` / `string`, exact |
+| `decfloat(name, { precision: 16 \| 34 })` | DECFLOAT (Firebird 4+) | `string`, exact |
+| `timestamp(name, { withTimezone: true })` | TIMESTAMP WITH TIME ZONE (Firebird 4+) | `Date` / `'… UTC'` string |
+| `time(name, { withTimezone: true })` | TIME WITH TIME ZONE (Firebird 4+) | `'HH:MM:SS[.fff] UTC'` |
 
-Import `timestamp`, `date`, `time` and `blob` from `drizzle-firebird`, **not** from `drizzle-orm/pg-core`: the pg-core versions expect PostgreSQL's text format and will mangle Firebird values. Temporal values use the client's local time zone, which is how node-firebird encodes them.
+Import `timestamp`, `date`, `time`, `blob` and `uuid` from `drizzle-firebird`, **not** from `drizzle-orm/pg-core`: the pg-core versions expect PostgreSQL's text format and will mangle Firebird values. Temporal values use the client's local time zone, which is how node-firebird encodes them.
+
+Time-zone columns accept any Firebird zone literal on input (`'2026-06-01 12:00 Europe/Bucharest'`, `'10:30 +02:00'`) and read back in UTC: node-firebird returns them as instants, so the original zone name is not kept. `uuid` values work with Firebird's `GEN_UUID()`, `UUID_TO_CHAR()` and `CHAR_TO_UUID()`; generate them in JS with `.$defaultFn(() => crypto.randomUUID())` or on the server with ``.default(sql`gen_uuid()`)``.
 
 Constraints and modifiers work as usual: `.primaryKey()`, `.notNull()`, `.default()`, `.$defaultFn()`, `.generatedByDefaultAsIdentity()` (Firebird 3+), `.generatedAlwaysAsIdentity()` (Firebird 4+), `index()`, `unique()`, `foreignKey()`.
 

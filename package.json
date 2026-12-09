@@ -47,5 +47,13 @@
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mariuz/drizzle-firebird.git"
+  },
+  "homepage": "https://github.com/mariuz/drizzle-firebird#readme",
+  "bugs": {
+    "url": "https://github.com/mariuz/drizzle-firebird/issues"
   }
 }

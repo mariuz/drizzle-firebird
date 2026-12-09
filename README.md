@@ -1,0 +1,194 @@
+# drizzle-firebird
+
+A [Drizzle ORM](https://orm.drizzle.team) driver for [Firebird](https://firebirdsql.org) 3, 4 and 5, built on the pure-JavaScript [node-firebird](https://github.com/hgourvest/node-firebird) client.
+
+```ts
+import { eq } from 'drizzle-orm';
+import { drizzle, firebirdTable, integer, varchar } from 'drizzle-firebird';
+
+const users = firebirdTable('users', {
+  id: integer('id').primaryKey().generatedByDefaultAsIdentity(),
+  name: varchar('name', { length: 50 }).notNull(),
+});
+
+const db = drizzle('firebird://SYSDBA:masterkey@localhost:3050//var/lib/firebird/data/app.fdb');
+
+const [ann] = await db.insert(users).values({ name: 'Ann' }).returning();
+const rows = await db.select().from(users).where(eq(users.id, ann.id)).limit(10);
+```
+
+> **Status: early (0.x).** The core query builder works and is tested against Firebird 3, 4 and 5.
+> Migrations (drizzle-kit) and relational queries (`db.query.*`) are not supported yet. See [Limitations](#limitations).
+
+## Install
+
+```sh
+npm install drizzle-firebird drizzle-orm node-firebird
+```
+
+`drizzle-orm` and `node-firebird` are peer dependencies.
+
+## Connecting
+
+```ts
+import * as Firebird from 'node-firebird';
+import { drizzle } from 'drizzle-firebird';
+
+// 1. Let drizzle-firebird create a node-firebird pool (blobAsText defaults to true)
+const db = drizzle({
+  connection: { host: 'localhost', port: 3050, database: '/data/app.fdb', user: 'SYSDBA', password: 'masterkey' },
+  poolSize: 10,
+  logger: true,
+});
+
+// 2. A firebird:// URI (also creates a pool)
+const db = drizzle('firebird://SYSDBA:masterkey@localhost:3050//data/app.fdb');
+
+// 3. Your own attachment or pool
+Firebird.attach(options, (err, attachment) => {
+  const db = drizzle(attachment);           // or drizzle({ client: attachment })
+});
+const db = drizzle(Firebird.pool(5, options));
+```
+
+When you create the attachment yourself, set **`blobAsText: true`** so `BLOB SUB_TYPE TEXT` columns (including `text()` and `json()`) arrive as strings.
+
+`db.$client` is the underlying node-firebird `Database` or pool (call `db.$client.destroy()` / `detach()` to close it).
+
+## Schema
+
+Tables are declared with `firebirdTable`. Column builders are drizzle's pg-core builders, plus Firebird-aware temporal and binary types:
+
+| Builder | Firebird type | JS type |
+|---|---|---|
+| `smallint`, `integer` | SMALLINT, INTEGER | `number` |
+| `bigint(name, { mode: 'number' \| 'bigint' })` | BIGINT | `number` / `bigint` |
+| `numeric`, `decimal` | NUMERIC, DECIMAL | `string` |
+| `real`, `doublePrecision` | FLOAT, DOUBLE PRECISION | `number` |
+| `varchar`, `char` | VARCHAR, CHAR | `string` |
+| `text` | BLOB SUB_TYPE TEXT (or a long VARCHAR) | `string` |
+| `json` | BLOB SUB_TYPE TEXT / VARCHAR holding JSON | parsed value |
+| `boolean` | BOOLEAN | `boolean` |
+| `timestamp(name, { mode: 'date' \| 'string' })` | TIMESTAMP | `Date` / `'YYYY-MM-DD HH:MM:SS[.fff]'` |
+| `date(name, { mode: 'string' \| 'date' })` | DATE | `'YYYY-MM-DD'` / `Date` |
+| `time` | TIME | `'HH:MM:SS[.fff]'` |
+| `blob` | BLOB SUB_TYPE BINARY | `Buffer` |
+
+Import `timestamp`, `date`, `time` and `blob` from `drizzle-firebird`, **not** from `drizzle-orm/pg-core`: the pg-core versions expect PostgreSQL's text format and will mangle Firebird values. Temporal values use the client's local time zone, which is how node-firebird encodes them.
+
+Constraints and modifiers work as usual: `.primaryKey()`, `.notNull()`, `.default()`, `.$defaultFn()`, `.generatedByDefaultAsIdentity()` (Firebird 3+), `.generatedAlwaysAsIdentity()` (Firebird 4+), `index()`, `unique()`, `foreignKey()`.
+
+### Identifier case
+
+Firebird stores unquoted identifiers in upper case. By default drizzle-firebird upper-cases every simple name and quotes it, so
+
+```ts
+firebirdTable('users', { createdAt: timestamp('created_at') })
+```
+
+produces `"USERS"."CREATED_AT"`, which matches a table created with plain `CREATE TABLE users (created_at TIMESTAMP)`. Quoting also lets you use reserved words such as `day`, `position` or `user` as column names.
+
+If your schema was created with quoted, case-sensitive names, pass `identifierCase: 'preserve'`:
+
+```ts
+const db = drizzle(attachment, { identifierCase: 'preserve' }); // "users"."createdAt"
+```
+
+drizzle's `casing: 'snake_case'` option is supported too and is applied before case folding.
+
+## Queries
+
+Everything in drizzle's SQL-like query builder:
+
+```ts
+await db.select().from(users).where(and(eq(users.city, 'Iasi'), gt(users.id, 10)))
+  .orderBy(desc(users.id)).limit(20).offset(40);         // OFFSET ? ROWS FETCH NEXT ? ROWS ONLY
+
+await db.select({ user: users.name, post: posts.title })
+  .from(users).leftJoin(posts, eq(posts.userId, users.id));
+
+await db.insert(users).values([{ name: 'A' }, { name: 'B' }]).returning();
+await db.update(users).set({ name: 'Anna' }).where(eq(users.id, 1)).returning();
+await db.delete(users).where(eq(users.id, 1)).returning({ id: users.id });
+
+await db.$count(users, eq(users.city, 'Iasi'));
+await db.select({ name: users.name }).from(users).unionAll(db.select({ name: admins.name }).from(admins));
+await db.select().from(users).where(eq(users.id, 1)).for('update');   // FOR UPDATE WITH LOCK
+
+const byName = db.select().from(users).where(eq(users.name, sql.placeholder('name'))).prepare('byName');
+await byName.execute({ name: 'Ann' });
+
+const { rows, rowCount } = await db.execute(sql`select count(*) as total from ${users}`);
+```
+
+`ilike` does not exist in Firebird. Use the helpers exported by this package instead of drizzle's:
+
+```ts
+import { ilike, notIlike, containing, startingWith } from 'drizzle-firebird';
+
+ilike(users.name, 'an%')         // lower(name) like lower(?)
+containing(users.name, 'AN')     // name containing ?   (case-insensitive substring)
+startingWith(users.name, 'An')   // name starting with ? (can use an index)
+```
+
+### Transactions
+
+```ts
+await db.transaction(async (tx) => {
+  await tx.insert(accounts).values({ owner: 'Ann', balance: 100 });
+
+  await tx.transaction(async (inner) => {       // nested: SAVEPOINT / ROLLBACK TO SAVEPOINT
+    await inner.update(accounts).set({ balance: 0 });
+    inner.rollback();
+  }).catch(() => {});
+}, {
+  isolationLevel: 'read committed',              // or 'repeatable read' (SNAPSHOT), 'serializable', 'read uncommitted'
+  accessMode: 'read write',
+  wait: true, waitTimeout: 5,                    // node-firebird TransactionOptions also accepted
+});
+```
+
+Without a transaction every statement runs in its own short transaction (node-firebird's auto-commit behaviour). With a pool, a transaction holds one pooled connection until it finishes.
+
+## How it works
+
+Firebird and PostgreSQL share a lot of SQL, so drizzle-firebird reuses drizzle's pg-core query builders and swaps in a `FirebirdDialect` that rewrites the parts that differ, plus a session on top of node-firebird:
+
+| PostgreSQL output | Firebird output |
+|---|---|
+| `$1, $2` parameters | `?` |
+| `limit $1 offset $2` | `offset ? rows fetch next ? rows only` |
+| `for update` / `skip locked` | `for update with lock` / `with lock skip locked` (Firebird 5) |
+| `(select …) union (select …) order by "col"` | `select … union select … order by 1` |
+| `insert … values (…), (…)` | one `insert` per row, run in one transaction |
+| `default` in a values list | the column is left out so the database default applies |
+| singleton `RETURNING` (Firebird 3/4) | normalised to the same row list as Firebird 5 |
+
+Binary BLOBs are read into `Buffer`s before the rows are returned.
+
+## Limitations
+
+- **No migrations / drizzle-kit.** drizzle-kit has no Firebird dialect. Write DDL yourself (`db.execute(sql\`create table …\`)` or isql). `db.migrate` throws.
+- **No relational queries** (`db.query.users.findMany({ with: … })`): they rely on PostgreSQL JSON functions and `LATERAL`.
+- Not supported by Firebird, and rejected with a clear error: `onConflictDoNothing/DoUpdate` (use `UPDATE OR INSERT` / `MERGE` through `sql`), `UPDATE … FROM`, `INTERSECT`/`EXCEPT`, `DISTINCT ON`, `FOR SHARE`, `WITH … INSERT`. NOWAIT is a transaction option (`{ wait: false }`).
+- **`.for('update')` currently returns no rows**: node-firebird (≤ 2.22) only fetches results for plain `SELECT` statements, not `SELECT … FOR UPDATE` (statement type `isc_info_sql_stmt_select_for_upd`). The SQL is correct and the lock is taken; the fix belongs in node-firebird.
+- `RETURNING` on an `UPDATE`/`DELETE` that touches more than one row needs Firebird 5. (Multi-row *inserts* with `returning()` work on every version, since each row is its own statement.)
+- Untyped parameters in a select list (`select ? from …`) fail with "Data type unknown"; wrap them in `cast(… as …)`.
+- `BIGINT`/`INT128` beyond 2^53 lose precision unless the connection uses node-firebird's `numericMode: 'safe'` or `'string'`.
+- Use drizzle's `sql` operators carefully: anything that emits PostgreSQL-only syntax (`ilike`, `::casts`, array operators, `jsonb` functions) will be passed to Firebird unchanged.
+
+## Development
+
+```sh
+npm install
+docker compose up -d                 # Firebird 3, 4 and 5 on ports 33053, 33054, 33055
+FIREBIRD_PORT=33055 npm test         # unit + integration tests
+npm run test:unit                    # SQL generation only, no server needed
+npm run typecheck && npm run build
+```
+
+Integration tests create a throw-away database at `/var/lib/firebird/data/drizzle-test-<pid>.fdb` on the server. Override with `FIREBIRD_HOST`, `FIREBIRD_PORT`, `FIREBIRD_DATABASE`, `FIREBIRD_USER`, `FIREBIRD_PASSWORD`.
+
+## License
+
+MIT

@@ -1,0 +1,235 @@
+import { entityKind, is } from 'drizzle-orm/entity';
+import { Param, SQL, sql, type Query } from 'drizzle-orm/sql';
+import * as drizzleUtils from 'drizzle-orm/utils';
+
+const { getTableColumns } = drizzleUtils;
+// Runtime export of drizzle-orm marked @internal (absent from its .d.ts).
+const orderSelectedFields = (drizzleUtils as any).orderSelectedFields as (fields: Record<string, unknown>) => { path: string[]; field: unknown }[];
+import { PgColumn, PgDialect, type PgDialectConfig } from 'drizzle-orm/pg-core';
+import type { PgInsertConfig, PgSelectConfig, PgUpdateConfig } from 'drizzle-orm/pg-core';
+
+/**
+ * How table / column / alias names are written into SQL.
+ *
+ * - `'upper'` (default): simple identifiers (`[A-Za-z_][A-Za-z0-9_$]*`) are
+ *   upper-cased before quoting, so `firebirdTable('users', { id: integer('id') })`
+ *   matches a table created with plain `CREATE TABLE users (id INTEGER)`
+ *   (Firebird stores unquoted identifiers in upper case). Anything else
+ *   (mixed punctuation, spaces, …) is quoted verbatim.
+ * - `'preserve'`: always quote the name exactly as written (use this when the
+ *   schema was created with quoted, case-sensitive identifiers).
+ */
+export type FirebirdIdentifierCase = 'upper' | 'preserve';
+
+export interface FirebirdDialectConfig extends PgDialectConfig {
+	identifierCase?: FirebirdIdentifierCase;
+}
+
+/** One SQL statement per row, produced for multi-row inserts. */
+export class FirebirdStatementList extends SQL {
+	static override readonly [entityKind]: string = 'FirebirdStatementList';
+
+	constructor(readonly statements: SQL[]) {
+		super(sql.join(statements, sql.raw(';\n')).queryChunks);
+	}
+}
+
+/** A query that has to be executed as several statements, in order, atomically. */
+export interface FirebirdQuery extends Query {
+	statements?: Query[];
+}
+
+const SIMPLE_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_$]*$/;
+
+/**
+ * SQL dialect for Firebird 3+.
+ *
+ * It reuses drizzle's pg-core query builders (schema definitions, operators,
+ * select/insert/update/delete builders) and rewrites the parts of the
+ * generated SQL where Firebird differs from PostgreSQL:
+ *
+ * - `?` positional parameters,
+ * - identifier case folding (see {@link FirebirdIdentifierCase}),
+ * - `OFFSET n ROWS FETCH NEXT m ROWS ONLY` instead of `LIMIT/OFFSET`,
+ * - `FOR UPDATE WITH LOCK [SKIP LOCKED]` row locking,
+ * - un-parenthesised `UNION [ALL]` (Firebird has no INTERSECT/EXCEPT),
+ * - one `INSERT` statement per row, omitting columns that should take their
+ *   database default (Firebird < 5 has neither multi-row `VALUES` nor
+ *   `DEFAULT` in a values list).
+ */
+export class FirebirdDialect extends PgDialect {
+	static override readonly [entityKind]: string = 'FirebirdDialect';
+
+	readonly identifierCase: FirebirdIdentifierCase;
+
+	constructor(config: FirebirdDialectConfig = {}) {
+		const { identifierCase = 'upper', ...pgConfig } = config;
+		super(pgConfig);
+		this.identifierCase = identifierCase;
+		// drizzle passes these around unbound (sql.toQuery({ escapeName: this.escapeName }))
+		this.escapeName = this.escapeName.bind(this);
+		this.escapeParam = this.escapeParam.bind(this);
+	}
+
+	override escapeName(name: string): string {
+		const folded = this.identifierCase === 'upper' && SIMPLE_IDENTIFIER.test(name) ? name.toUpperCase() : name;
+		return `"${folded.replace(/"/g, '""')}"`;
+	}
+
+	override escapeParam(_num: number): string {
+		return '?';
+	}
+
+	override async migrate(): Promise<void> {
+		throw new Error('drizzle-firebird: migrations are not supported (drizzle-kit has no Firebird dialect). Manage DDL yourself.');
+	}
+
+	private buildPagination(limit: PgSelectConfig['limit'], offset: PgSelectConfig['offset']): SQL | undefined {
+		const hasLimit = typeof limit === 'object' || (typeof limit === 'number' && limit >= 0);
+		const chunks: SQL[] = [];
+		if (offset) chunks.push(sql` offset ${offset} rows`);
+		if (hasLimit) chunks.push(sql` fetch next ${limit} rows only`);
+		return chunks.length ? sql.join(chunks) : undefined;
+	}
+
+	override buildSelectQuery(config: PgSelectConfig): SQL {
+		const { limit, offset, lockingClause, setOperators, distinct } = config;
+		if (distinct && distinct !== true) {
+			throw new Error('drizzle-firebird: SELECT DISTINCT ON is not supported by Firebird');
+		}
+
+		const base = super.buildSelectQuery({
+			...config,
+			limit: undefined,
+			offset: undefined,
+			lockingClause: undefined,
+			setOperators: [],
+		});
+
+		const parts: SQL[] = [base];
+		const pagination = this.buildPagination(limit, offset);
+		if (pagination) parts.push(pagination);
+
+		if (lockingClause) {
+			if (lockingClause.strength !== 'update') {
+				throw new Error(`drizzle-firebird: FOR ${lockingClause.strength.toUpperCase()} is not supported, use .for('update')`);
+			}
+			if (lockingClause.config.noWait) {
+				throw new Error('drizzle-firebird: NOWAIT is a transaction option in Firebird; start the transaction with { wait: false } instead');
+			}
+			const of = lockingClause.config.of;
+			const ofSql = of
+				? sql` of ${sql.join((Array.isArray(of) ? of : [of]).map((t) => sql`${t}`), sql`, `)}`
+				: undefined;
+			parts.push(sql` for update${ofSql} with lock`);
+			if (lockingClause.config.skipLocked) parts.push(sql` skip locked`);
+		}
+
+		const query = sql.join(parts);
+		return setOperators.length > 0 ? this.buildSetOperations(query, setOperators) : query;
+	}
+
+	override buildSetOperationQuery({
+		leftSelect,
+		setOperator: { type, isAll, rightSelect, limit, orderBy, offset },
+	}: {
+		leftSelect: SQL;
+		setOperator: PgSelectConfig['setOperators'][number];
+	}): SQL {
+		if (type !== 'union') {
+			throw new Error(`drizzle-firebird: ${type.toUpperCase()} is not supported by Firebird (only UNION / UNION ALL)`);
+		}
+		const leftChunk = sql`${leftSelect.getSQL()} `;
+		const rightChunk = sql`${rightSelect.getSQL()}`;
+		let orderBySql: SQL | undefined;
+		if (orderBy && orderBy.length > 0) {
+			// Firebird only accepts result-column positions in the ORDER BY of a UNION.
+			const selected = orderSelectedFields((rightSelect as any).getSelectedFields?.() ?? {});
+			const toPosition = (column: PgColumn) => {
+				const index = selected.findIndex(({ field }) => field === column || (is(field, PgColumn) && field.name === column.name));
+				return index >= 0 ? sql.raw(String(index + 1)) : sql.identifier(column.name);
+			};
+			const orderByValues = orderBy.map((item) => {
+				if (is(item, PgColumn)) return toPosition(item);
+				if (is(item, SQL)) {
+					return new SQL(item.queryChunks.map((chunk) => (is(chunk, PgColumn) ? toPosition(chunk) : chunk)));
+				}
+				return sql`${item}`;
+			});
+			orderBySql = sql` order by ${sql.join(orderByValues, sql`, `)}`;
+		}
+		const operatorChunk = sql.raw(`${type} ${isAll ? 'all ' : ''}`);
+		const pagination = this.buildPagination(limit, offset);
+		return sql`${leftChunk}${operatorChunk}${rightChunk}${orderBySql}${pagination}`;
+	}
+
+	override buildUpdateQuery(config: PgUpdateConfig): SQL {
+		if (config.from || (config.joins && config.joins.length > 0)) {
+			throw new Error('drizzle-firebird: UPDATE ... FROM / JOIN is not supported by Firebird; use a subquery in WHERE or MERGE');
+		}
+		return super.buildUpdateQuery(config);
+	}
+
+	override buildInsertQuery(config: PgInsertConfig): SQL {
+		const { table, values: valuesOrSelect, onConflict, returning, select, overridingSystemValue_ } = config;
+		if (onConflict) {
+			throw new Error('drizzle-firebird: ON CONFLICT is not supported by Firebird; use UPDATE OR INSERT / MERGE via sql``');
+		}
+		if (config.withList && config.withList.length > 0) {
+			throw new Error('drizzle-firebird: WITH ... INSERT is not supported by Firebird');
+		}
+		if (select) return super.buildInsertQuery(config);
+
+		const columns = getTableColumns(table);
+		const casing = (this as any).casing as { getColumnCasing(col: unknown): string };
+		const colEntries = Object.entries(columns).filter(([, col]) => !(col as any).shouldDisableInsert());
+		const returningSql = returning
+			? sql` returning ${(this as any).buildSelection(returning, { isSingleTable: true })}`
+			: undefined;
+		const overridingSql = overridingSystemValue_ === true ? sql` overriding system value` : undefined;
+
+		const rows = valuesOrSelect as Record<string, Param | SQL>[];
+		const statements = rows.map((row) => {
+			const names: SQL[] = [];
+			const values: (Param | SQL)[] = [];
+			for (const [fieldName, col] of colEntries) {
+				const colValue = row[fieldName];
+				let value: Param | SQL | undefined;
+				if (colValue === undefined || (is(colValue, Param) && colValue.value === undefined)) {
+					if (col.defaultFn !== undefined) {
+						const r = col.defaultFn();
+						value = is(r, SQL) ? r : sql.param(r, col);
+					} else if (!col.default && col.onUpdateFn !== undefined) {
+						const r = col.onUpdateFn();
+						value = is(r, SQL) ? r : sql.param(r, col);
+					}
+					// otherwise: leave the column out so the database default applies
+				} else {
+					value = colValue;
+				}
+				if (value !== undefined) {
+					names.push(sql`${sql.identifier(casing.getColumnCasing(col))}`);
+					values.push(value);
+				}
+			}
+			const body = names.length
+				? sql` (${sql.join(names, sql`, `)})${overridingSql} values (${sql.join(values, sql`, `)})`
+				: sql` default values`;
+			return sql`insert into ${table}${body}${returningSql}`;
+		});
+
+		return statements.length === 1 ? statements[0]! : new FirebirdStatementList(statements);
+	}
+
+	override sqlToQuery(sqlObj: SQL, invokeSource?: 'indexes' | undefined): FirebirdQuery {
+		if (is(sqlObj, FirebirdStatementList)) {
+			const statements = sqlObj.statements.map((s) => super.sqlToQuery(s, invokeSource));
+			return {
+				sql: statements.map((s) => s.sql).join(';\n'),
+				params: statements.flatMap((s) => s.params),
+				statements,
+			};
+		}
+		return super.sqlToQuery(sqlObj, invokeSource);
+	}
+}

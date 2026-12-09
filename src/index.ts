@@ -1,0 +1,39 @@
+export { drizzle, FirebirdDatabase } from './driver.js';
+export type { FirebirdDatabaseWithClient, FirebirdDrizzleConfig } from './driver.js';
+export { FirebirdDialect, FirebirdStatementList } from './dialect.js';
+export type { FirebirdDialectConfig, FirebirdIdentifierCase, FirebirdQuery } from './dialect.js';
+export { FirebirdPreparedQuery, FirebirdSession, FirebirdTransaction } from './session.js';
+export type {
+	FirebirdClient,
+	FirebirdExecutor,
+	FirebirdQueryResult,
+	FirebirdQueryResultHKT,
+	FirebirdTransactionConfig,
+} from './session.js';
+export { blob, date, time, timestamp } from './columns.js';
+export { containing, ilike, notIlike, startingWith } from './expressions.js';
+
+// Schema building blocks that work unchanged on Firebird.
+export {
+	pgTable as firebirdTable,
+	alias,
+	bigint,
+	boolean,
+	char,
+	check,
+	customType,
+	decimal,
+	doublePrecision,
+	foreignKey,
+	index,
+	integer,
+	json,
+	numeric,
+	primaryKey,
+	real,
+	smallint,
+	text,
+	unique,
+	uniqueIndex,
+	varchar,
+} from 'drizzle-orm/pg-core';

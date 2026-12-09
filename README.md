@@ -168,6 +168,23 @@ await db.insert(users).values(rows).onConflictDoNothing();   // skip rows whose 
 - Each source value is cast to its column type (`cast(? as varchar(50))`); give `varchar` and `numeric` columns a length/precision so the cast matches the table.
 - `returning()` returns the rows that were inserted or updated; rows skipped by `onConflictDoNothing` or `setWhere` are left out.
 
+### Streaming large results
+
+`iterate()` reads a select row by row instead of loading the whole result into memory:
+
+```ts
+import { iterate } from 'drizzle-firebird';
+
+for await (const order of iterate(db.select().from(orders).where(gt(orders.total, 100)))) {
+  await exportRow(order);          // the next rows are fetched only when you are ready
+}
+
+const byCustomer = db.select().from(orders).where(eq(orders.customerId, sql.placeholder('id'))).prepare('byCustomer');
+for await (const order of iterate(byCustomer, { id: 42 })) { … }
+```
+
+It uses node-firebird's `queryStream`: rows arrive in chunks of `fetchSize` (default 200) with backpressure and are mapped exactly like `await query` results, including joins and BLOBs. It works inside `db.transaction()`. With a pool, one connection is held until the loop ends. Leaving the loop early (`break`, `return`, an exception) closes the cursor and gives the connection back.
+
 ### Transactions
 
 ```ts

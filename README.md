@@ -138,6 +138,10 @@ containing(users.name, 'AN')     // name containing ?   (case-insensitive substr
 startingWith(users.name, 'An')   // name starting with ? (can use an index)
 ```
 
+### Bulk inserts
+
+`db.insert(t).values(rows)` is all-or-nothing: on its own it runs in one transaction, inside `db.transaction()` it runs under a savepoint, so a failing row never leaves the earlier rows behind. On Firebird 4+, rows without `returning()` are sent with the wire batch API instead of one statement per row, which is several times faster (1000 rows: 2.6 s → 0.4 s against a local Firebird 5). Batches are split so none carries more than 1000 BLOB values, the server's limit. Upserts without `returning()` are batched the same way.
+
 ### Upserts
 
 `onConflictDoUpdate` and `onConflictDoNothing` become a Firebird `MERGE`, one per row, on Firebird 3, 4 and 5:
@@ -193,7 +197,7 @@ Firebird and PostgreSQL share a lot of SQL, so drizzle-firebird reuses drizzle's
 | `limit $1 offset $2` | `offset ? rows fetch next ? rows only` |
 | `for update` / `skip locked` | `for update with lock` / `with lock skip locked` (Firebird 5) |
 | `(select …) union (select …) order by "col"` | `select … union select … order by 1` |
-| `insert … values (…), (…)` | one `insert` per row, run in one transaction |
+| `insert … values (…), (…)` | one `insert` per row, all-or-nothing; on Firebird 4+ rows without `returning()` go through the batch API in one round trip |
 | `default` in a values list | the column is left out so the database default applies |
 | `insert … on conflict do update / do nothing` | `merge into … using (select cast(? as …) …) as excluded …`, one per row |
 | singleton `RETURNING` (Firebird 3/4) | normalised to the same row list as Firebird 5 |

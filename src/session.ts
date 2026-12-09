@@ -104,6 +104,70 @@ function isTransaction(executor: FirebirdExecutor): boolean {
 	return typeof (executor as Firebird.Transaction).commitAsync === 'function';
 }
 
+const MULTI_ROW_SAVEPOINT = 'DRIZZLE_MULTI_ROW';
+
+/**
+ * Run identical statements through the Firebird 4+ batch API (one round trip per chunk).
+ * Returns the number of affected rows, or undefined when the server does not
+ * support batches (Firebird 3), in which case nothing was sent.
+ */
+async function runBatch(
+	executor: FirebirdExecutor,
+	statements: Query[],
+	placeholderValues: Record<string, unknown>,
+	logger: Logger,
+): Promise<number | undefined> {
+	const batch = (executor as Partial<Firebird.Transaction>).executeBatchAsync;
+	if (typeof batch !== 'function') return undefined;
+	const sqlText = statements[0]!.sql;
+	const rows = statements.map((s) => fillPlaceholders(s.params, placeholderValues) as Firebird.QueryParams);
+	let affected = 0;
+	for (const [index, chunk] of chunkBatchRows(rows).entries()) {
+		let result: Firebird.BatchResult;
+		try {
+			result = await batch.call(executor, sqlText, chunk, { multiError: false });
+		} catch (error) {
+			// Firebird 3: refused client-side before anything is sent.
+			if (index === 0 && error instanceof Error && /requires protocol 16/.test(error.message)) return undefined;
+			throw error;
+		}
+		logger.logQuery(`${sqlText} -- batch of ${chunk.length} rows`, chunk.flat());
+		if (!result.success) {
+			throw result.errors[0]?.error ?? new Error(`drizzle-firebird: batch failed at record ${result.errorRecordNumbers[0]}`);
+		}
+		affected += result.updateCounts.reduce((sum, n) => sum + Math.max(n, 0), 0);
+	}
+	return affected;
+}
+
+/** Firebird accepts at most 1000 temporary BLOBs per batch. */
+const MAX_BATCH_BLOBS = 1000;
+const MAX_BATCH_ROWS = 1000;
+
+/**
+ * Split batch rows so no chunk can exceed the server's BLOB limit. Parameter
+ * types are not known here, so every string / Buffer / object value counts
+ * as a possible BLOB; NULLs and numbers don't.
+ */
+function chunkBatchRows(rows: Firebird.QueryParams[]): Firebird.QueryParams[][] {
+	const chunks: Firebird.QueryParams[][] = [];
+	let current: Firebird.QueryParams[] = [];
+	let blobs = 0;
+	for (const row of rows) {
+		const values = Array.isArray(row) ? row : Object.values(row);
+		const rowBlobs = values.filter((v) => typeof v === 'string' || (typeof v === 'object' && v !== null && !(v instanceof Date))).length;
+		if (current.length > 0 && (blobs + rowBlobs > MAX_BATCH_BLOBS || current.length >= MAX_BATCH_ROWS)) {
+			chunks.push(current);
+			current = [];
+			blobs = 0;
+		}
+		current.push(row);
+		blobs += rowBlobs;
+	}
+	if (current.length > 0) chunks.push(current);
+	return chunks;
+}
+
 async function runQuery(
 	executor: FirebirdExecutor,
 	query: Query,
@@ -141,22 +205,51 @@ export class FirebirdPreparedQuery<T extends PreparedQueryConfig> extends PgPrep
 			return withExecutor(this.client, (ex) => runQuery(ex, this.firebirdQuery, params, arrayMode));
 		}
 
-		// Multi-row insert: one statement per row, all in one transaction.
+		// Multi-row insert / upsert: one statement per row, all-or-nothing.
+		// Without RETURNING, consecutive rows with the same SQL go through the
+		// Firebird 4+ batch API in one round trip.
+		const useBatch = !this.fields && !this.customResultMapper;
 		const runAll = async (ex: FirebirdExecutor) => {
 			const rows: any[] = [];
 			let affected = 0;
 			let last: Firebird.QueryResult<any> | undefined;
-			for (const statement of statements) {
-				const params = fillPlaceholders(statement.params, placeholderValues);
-				this.logger.logQuery(statement.sql, params);
-				const r = await runQuery(ex, statement, params, arrayMode);
-				rows.push(...r.rows);
-				affected += r.result.affectedRows ?? 0;
-				last = r.result;
+			for (let i = 0; i < statements.length; ) {
+				let end = i + 1;
+				while (useBatch && end < statements.length && statements[end]!.sql === statements[i]!.sql) end++;
+				const group = statements.slice(i, end);
+				i = end;
+				if (group.length > 1) {
+					const batched = await runBatch(ex, group, placeholderValues, this.logger);
+					if (batched !== undefined) {
+						affected += batched;
+						continue;
+					}
+				}
+				for (const statement of group) {
+					const params = fillPlaceholders(statement.params, placeholderValues);
+					this.logger.logQuery(statement.sql, params);
+					const r = await runQuery(ex, statement, params, arrayMode);
+					rows.push(...r.rows);
+					affected += r.result.affectedRows ?? 0;
+					last = r.result;
+				}
 			}
-			return { rows, result: { ...last!, affectedRows: affected } as Firebird.QueryResult<any> };
+			const result = { rows, fields: last?.fields ?? [], warnings: [], ...last, affectedRows: affected };
+			return { rows, result: result as Firebird.QueryResult<any> };
 		};
-		if (this.session.isInTransaction()) return runAll(this.client as FirebirdExecutor);
+		if (this.session.isInTransaction()) {
+			// Inside the caller's transaction: a savepoint makes the statement list atomic.
+			const tx = this.client as FirebirdExecutor;
+			await tx.executeAsync(`savepoint ${MULTI_ROW_SAVEPOINT}`);
+			try {
+				const out = await runAll(tx);
+				await tx.executeAsync(`release savepoint ${MULTI_ROW_SAVEPOINT} only`);
+				return out;
+			} catch (error) {
+				await tx.executeAsync(`rollback to savepoint ${MULTI_ROW_SAVEPOINT}`);
+				throw error;
+			}
+		}
 		return this.session.transaction(async (tx) => runAll((tx as any).session.client), undefined);
 	}
 

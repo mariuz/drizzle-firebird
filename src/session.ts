@@ -72,7 +72,7 @@ async function withExecutor<T>(client: FirebirdClient | FirebirdExecutor, work: 
 	try {
 		return await work(db);
 	} finally {
-		db.detach();
+		await db.detachAsync();
 	}
 }
 
@@ -263,6 +263,32 @@ export class FirebirdPreparedQuery<T extends PreparedQueryConfig> extends PgPrep
 		const { rows } = await this.run(placeholderValues, true);
 		if (customResultMapper) return customResultMapper(rows);
 		return rows.map((row: unknown[]) => mapResultRow(fields!, row, (this as any).joinsNotNullableMap));
+	}
+
+	/**
+	 * Stream the result row by row (node-firebird queryStream, with
+	 * backpressure). Rows are mapped like execute() results. Breaking out of
+	 * the loop closes the cursor; a pooled connection is held until then.
+	 */
+	async *iterator(placeholderValues: Record<string, unknown> = {}): AsyncGenerator<any> {
+		if (this.firebirdQuery.statements) {
+			throw new Error('drizzle-firebird: iterate() supports single statements (selects), not multi-row inserts');
+		}
+		const params = fillPlaceholders(this.firebirdQuery.params, placeholderValues);
+		this.logger.logQuery(this.firebirdQuery.sql, params);
+		const pooled = isPool(this.client) ? await this.client.getAsync() : undefined;
+		const executor = (pooled ?? this.client) as Firebird.Database | Firebird.Transaction;
+		try {
+			const arrayMode = !!this.fields || !!this.customResultMapper;
+			const stream = executor.queryStream(this.firebirdQuery.sql, params as Firebird.QueryParams, { asObject: !arrayMode });
+			for await (const row of stream) {
+				if (this.customResultMapper) yield (this.customResultMapper([row]) as unknown[])[0];
+				else if (this.fields) yield mapResultRow(this.fields, row, (this as any).joinsNotNullableMap);
+				else yield row;
+			}
+		} finally {
+			await pooled?.detachAsync();
+		}
 	}
 
 	async all(placeholderValues: Record<string, unknown> = {}): Promise<T['all']> {

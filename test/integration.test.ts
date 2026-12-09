@@ -17,6 +17,7 @@ import {
 	time,
 	timestamp,
 	varchar,
+	excluded,
 	type FirebirdDatabaseWithClient,
 } from '../src/index.js';
 import { attachOrCreate, connection } from './setup.js';
@@ -189,6 +190,87 @@ describe('CRUD', () => {
 		const res = await db.execute(sql`select count(*) as total from ${users} where ${users.name} = ${'Ann'}`);
 		expect(res.rows).toEqual([{ TOTAL: 1 }]);
 		expect(res.rowCount).toBe(1);
+	});
+});
+
+describe('upserts', () => {
+	it('inserts or updates with onConflictDoUpdate', async () => {
+		const upsert = (id: number, name: string) =>
+			db
+				.insert(users)
+				.values({ id, name, city: 'Iasi' })
+				.onConflictDoUpdate({ target: users.id, set: { name: excluded(users.name), city: sql`${users.city} || '!'` } })
+				.returning({ id: users.id, name: users.name, city: users.city });
+
+		expect(await upsert(100, 'Ann')).toEqual([{ id: 100, name: 'Ann', city: 'Iasi' }]);
+		expect(await upsert(100, 'Anna')).toEqual([{ id: 100, name: 'Anna', city: 'Iasi!' }]);
+		expect(await db.$count(users)).toBe(1);
+	});
+
+	it('skips existing rows with onConflictDoNothing (default target: primary key)', async () => {
+		await db.insert(users).values({ id: 1, name: 'Ann' });
+		const rows = await db
+			.insert(users)
+			.values([{ id: 1, name: 'changed' }, { id: 2, name: 'Bob' }])
+			.onConflictDoNothing()
+			.returning({ id: users.id, name: users.name });
+		expect(rows).toEqual([{ id: 2, name: 'Bob' }]);
+		const names = (await db.select({ name: users.name }).from(users).orderBy(users.id)).map((r) => r.name);
+		expect(names).toEqual(['Ann', 'Bob']);
+	});
+
+	it('honours setWhere', async () => {
+		await db.insert(users).values({ id: 1, name: 'Ann', city: 'Cluj' });
+		const rows = await db
+			.insert(users)
+			.values({ id: 1, name: 'x' })
+			.onConflictDoUpdate({ target: users.id, set: { name: excluded(users.name) }, setWhere: sql`${users.city} is null` })
+			.returning();
+		expect(rows).toEqual([]);
+		expect((await db.select({ name: users.name }).from(users))[0]!.name).toBe('Ann');
+	});
+
+	it('reports the number of affected rows', async () => {
+		await db.insert(users).values({ id: 1, name: 'Ann' });
+		const result = await db
+			.insert(users)
+			.values([{ id: 1, name: 'A' }, { id: 2, name: 'B' }, { id: 3, name: 'C' }])
+			.onConflictDoUpdate({ target: users.id, set: { name: excluded(users.name) } });
+		expect(result.rowCount).toBe(3);
+	});
+
+	it('casts every column type in the source row', async () => {
+		await db.delete(kinds);
+		const row = {
+			id: 7,
+			ts: new Date(2026, 0, 2, 3, 4, 5, 600),
+			day: '2026-01-02',
+			clock: '03:04:05',
+			amount: '12.34',
+			big: 123456789,
+			doc: { tags: ['x'] },
+			body: 'long text '.repeat(1000),
+			bin: Buffer.from([9, 8, 7]),
+		};
+		for (let i = 0; i < 2; i++) {
+			await db.insert(kinds).values(row).onConflictDoUpdate({
+				target: kinds.id,
+				set: { body: excluded(kinds.body), doc: excluded(kinds.doc), ts: excluded(kinds.ts) },
+			});
+		}
+		const [saved] = await db.select().from(kinds);
+		expect(saved).toMatchObject(row);
+	});
+
+	it('works inside a transaction', async () => {
+		await expect(
+			db.transaction(async (tx) => {
+				await tx.insert(users).values({ id: 5, name: 'tx' }).onConflictDoNothing();
+				expect(await tx.$count(users)).toBe(1);
+				tx.rollback();
+			}),
+		).rejects.toThrow();
+		expect(await db.$count(users)).toBe(0);
 	});
 });
 

@@ -131,6 +131,32 @@ containing(users.name, 'AN')     // name containing ?   (case-insensitive substr
 startingWith(users.name, 'An')   // name starting with ? (can use an index)
 ```
 
+### Upserts
+
+`onConflictDoUpdate` and `onConflictDoNothing` become a Firebird `MERGE`, one per row, on Firebird 3, 4 and 5:
+
+```ts
+import { excluded } from 'drizzle-firebird';
+
+await db.insert(users)
+  .values({ id: 1, name: 'Ann' })
+  .onConflictDoUpdate({
+    target: users.id,                          // conflict columns; defaults to the primary key
+    set: { name: excluded(users.name), visits: sql`${users.visits} + 1` },
+    setWhere: sql`${users.locked} = false`,    // only update rows matching this
+  })
+  .returning();
+
+await db.insert(users).values(rows).onConflictDoNothing();   // skip rows whose primary key exists
+```
+
+`excluded(column)` is the value proposed for insertion, like PostgreSQL's `excluded.column`; with the default identifier case, raw ``sql`excluded.name` `` works too. Differences from PostgreSQL:
+
+- The target columns are compared explicitly (`MERGE … ON t.k = excluded.k`), so they don't need a unique index, and every row must give them a value. `targetWhere` is ANDed into that condition.
+- `excluded` holds only the columns the row provides, not database defaults.
+- Each source value is cast to its column type (`cast(? as varchar(50))`); give `varchar` and `numeric` columns a length/precision so the cast matches the table.
+- `returning()` returns the rows that were inserted or updated; rows skipped by `onConflictDoNothing` or `setWhere` are left out.
+
 ### Transactions
 
 ```ts
@@ -162,6 +188,7 @@ Firebird and PostgreSQL share a lot of SQL, so drizzle-firebird reuses drizzle's
 | `(select …) union (select …) order by "col"` | `select … union select … order by 1` |
 | `insert … values (…), (…)` | one `insert` per row, run in one transaction |
 | `default` in a values list | the column is left out so the database default applies |
+| `insert … on conflict do update / do nothing` | `merge into … using (select cast(? as …) …) as excluded …`, one per row |
 | singleton `RETURNING` (Firebird 3/4) | normalised to the same row list as Firebird 5 |
 
 Binary BLOBs are read into `Buffer`s before the rows are returned.
@@ -170,7 +197,7 @@ Binary BLOBs are read into `Buffer`s before the rows are returned.
 
 - **No migrations / drizzle-kit.** drizzle-kit has no Firebird dialect. Write DDL yourself (`db.execute(sql\`create table …\`)` or isql). `db.migrate` throws.
 - **No relational queries** (`db.query.users.findMany({ with: … })`): they rely on PostgreSQL JSON functions and `LATERAL`.
-- Not supported by Firebird, and rejected with a clear error: `onConflictDoNothing/DoUpdate` (use `UPDATE OR INSERT` / `MERGE` through `sql`), `UPDATE … FROM`, `INTERSECT`/`EXCEPT`, `DISTINCT ON`, `FOR SHARE`, `WITH … INSERT`. NOWAIT is a transaction option (`{ wait: false }`).
+- Not supported by Firebird, and rejected with a clear error: upserts on `insert … select`, `UPDATE … FROM`, `INTERSECT`/`EXCEPT`, `DISTINCT ON`, `FOR SHARE`, `WITH … INSERT`. NOWAIT is a transaction option (`{ wait: false }`).
 - `RETURNING` on an `UPDATE`/`DELETE` that touches more than one row needs Firebird 5. (Multi-row *inserts* with `returning()` work on every version, since each row is its own statement.)
 - Untyped parameters in a select list (`select ? from …`) fail with "Data type unknown"; wrap them in `cast(… as …)`.
 - `BIGINT`/`INT128` beyond 2^53 lose precision unless the connection uses node-firebird's `numericMode: 'safe'` or `'string'`.

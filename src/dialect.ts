@@ -5,7 +5,9 @@ import * as drizzleUtils from 'drizzle-orm/utils';
 const { getTableColumns } = drizzleUtils;
 // Runtime export of drizzle-orm marked @internal (absent from its .d.ts).
 const orderSelectedFields = (drizzleUtils as any).orderSelectedFields as (fields: Record<string, unknown>) => { path: string[]; field: unknown }[];
-import { PgColumn, PgDialect, type PgDialectConfig } from 'drizzle-orm/pg-core';
+import { PgColumn, PgDialect, getTableConfig, type PgDialectConfig, type PgTable } from 'drizzle-orm/pg-core';
+import { getTableName } from 'drizzle-orm/table';
+import { EXCLUDED_ALIAS, type FirebirdUpsertConfig } from './insert.js';
 import type { PgInsertConfig, PgSelectConfig, PgUpdateConfig } from 'drizzle-orm/pg-core';
 
 /**
@@ -37,6 +39,31 @@ export class FirebirdStatementList extends SQL {
 /** A query that has to be executed as several statements, in order, atomically. */
 export interface FirebirdQuery extends Query {
 	statements?: Query[];
+}
+
+/** Primary-key columns: column-level .primaryKey() or a table-level primaryKey(). */
+function primaryKeyColumns(table: PgTable): PgColumn[] {
+	const config = getTableConfig(table);
+	const single = config.columns.filter((col) => col.primary);
+	return single.length > 0 ? single : (config.primaryKeys[0]?.columns ?? []);
+}
+
+/**
+ * Firebird type for CAST(? AS ...) in an upsert's source row. Firebird cannot
+ * infer the type of a parameter in a bare select list, so each value is cast
+ * to its column's type.
+ */
+export function firebirdCastType(column: PgColumn): string {
+	const type = column.getSQLType().toLowerCase().trim();
+	if (/^(text|json|jsonb)$/.test(type)) return 'blob sub_type text';
+	if (type === 'varchar' || type === 'character varying') return 'varchar(8191)';
+	if (type === 'char' || type === 'character') return 'char(1)';
+	if (type === 'real') return 'float';
+	if (type === 'numeric' || type === 'decimal') return 'numeric(18, 6)';
+	if (/^(numeric|decimal)\(\d+\)$/.test(type)) return type.replace(')', ', 0)');
+	if (type === 'serial' || type === 'smallserial') return 'integer';
+	if (type === 'bigserial') return 'bigint';
+	return type.replace(/^character varying/, 'varchar').replace(/^character/, 'char');
 }
 
 const SIMPLE_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_$]*$/;
@@ -172,8 +199,10 @@ export class FirebirdDialect extends PgDialect {
 
 	override buildInsertQuery(config: PgInsertConfig): SQL {
 		const { table, values: valuesOrSelect, onConflict, returning, select, overridingSystemValue_ } = config;
+		const upsert = (config as PgInsertConfig & { firebirdUpsert?: FirebirdUpsertConfig }).firebirdUpsert;
 		if (onConflict) {
-			throw new Error('drizzle-firebird: ON CONFLICT is not supported by Firebird; use UPDATE OR INSERT / MERGE via sql``');
+			// only reachable through a builder drizzle-firebird did not create (e.g. insert ... select)
+			throw new Error('drizzle-firebird: onConflictDoNothing / onConflictDoUpdate are only supported with .values()');
 		}
 		if (config.withList && config.withList.length > 0) {
 			throw new Error('drizzle-firebird: WITH ... INSERT is not supported by Firebird');
@@ -192,6 +221,7 @@ export class FirebirdDialect extends PgDialect {
 		const statements = rows.map((row) => {
 			const names: SQL[] = [];
 			const values: (Param | SQL)[] = [];
+			const valueColumns: PgColumn[] = [];
 			for (const [fieldName, col] of colEntries) {
 				const colValue = row[fieldName];
 				let value: Param | SQL | undefined;
@@ -210,8 +240,10 @@ export class FirebirdDialect extends PgDialect {
 				if (value !== undefined) {
 					names.push(sql`${sql.identifier(casing.getColumnCasing(col))}`);
 					values.push(value);
+					valueColumns.push(col);
 				}
 			}
+			if (upsert) return this.buildMerge(table, upsert, valueColumns, values, returning);
 			const body = names.length
 				? sql` (${sql.join(names, sql`, `)})${overridingSql} values (${sql.join(values, sql`, `)})`
 				: sql` default values`;
@@ -219,6 +251,58 @@ export class FirebirdDialect extends PgDialect {
 		});
 
 		return statements.length === 1 ? statements[0]! : new FirebirdStatementList(statements);
+	}
+
+	/**
+	 * One upserted row as a Firebird MERGE. The proposed row is the `excluded`
+	 * source, so `excluded(col)` / `excluded.col` work as in PostgreSQL:
+	 *
+	 *   merge into T
+	 *   using (select cast(? as type) as "C", ... from rdb$database) as "EXCLUDED"
+	 *   on (T."K" = "EXCLUDED"."K" [and targetWhere])
+	 *   [when matched [and setWhere] then update set ...]
+	 *   when not matched then insert (...) values ("EXCLUDED"."C", ...)
+	 *   [returning T."C", ...]
+	 */
+	private buildMerge(
+		table: PgTable,
+		upsert: FirebirdUpsertConfig,
+		columns: PgColumn[],
+		values: (Param | SQL)[],
+		returning: PgInsertConfig['returning'],
+	): SQL {
+		const casing = (this as any).casing as { getColumnCasing(col: unknown): string };
+		const nameOf = (col: { name: string }) => (is(col, PgColumn) ? casing.getColumnCasing(col) : col.name);
+		const source = sql.identifier(EXCLUDED_ALIAS);
+
+		const target = upsert.target ?? primaryKeyColumns(table);
+		if (target.length === 0) {
+			throw new Error(`drizzle-firebird: upsert on "${getTableName(table)}" needs a target: the table has no primary key`);
+		}
+		const provided = new Set(columns.map(nameOf));
+		for (const col of target) {
+			if (!provided.has(nameOf(col))) {
+				throw new Error(`drizzle-firebird: upsert target column "${nameOf(col)}" must have a value in every row`);
+			}
+		}
+
+		const sourceColumns = columns.map(
+			(col, i) => sql`cast(${values[i]} as ${sql.raw(firebirdCastType(col))}) as ${sql.identifier(nameOf(col))}`,
+		);
+		const on = target.map((col) => sql`${table}.${sql.identifier(nameOf(col))} = ${source}.${sql.identifier(nameOf(col))}`);
+		if (upsert.targetWhere) on.push(sql`(${upsert.targetWhere})`);
+
+		const matched =
+			upsert.action === 'update'
+				? sql` when matched${upsert.setWhere ? sql` and (${upsert.setWhere})` : undefined} then update set ${this.buildUpdateSet(table, upsert.set as any)}`
+				: undefined;
+		const insertNames = columns.map((col) => sql.identifier(nameOf(col)));
+		const insertValues = columns.map((col) => sql`${source}.${sql.identifier(nameOf(col))}`);
+		const returningSql = returning
+			? sql` returning ${(this as any).buildSelection(returning, { isSingleTable: false })}`
+			: undefined;
+
+		return sql`merge into ${table} using (select ${sql.join(sourceColumns, sql`, `)} from rdb$database) as ${source} on (${sql.join(on, sql` and `)})${matched} when not matched then insert (${sql.join(insertNames, sql`, `)}) values (${sql.join(insertValues, sql`, `)})${returningSql}`;
 	}
 
 	override sqlToQuery(sqlObj: SQL, invokeSource?: 'indexes' | undefined): FirebirdQuery {

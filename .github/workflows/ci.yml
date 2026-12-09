@@ -30,6 +30,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
+      - run: npm run test:package
       - name: Wait for Firebird
         run: |
           for i in $(seq 1 30); do

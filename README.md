@@ -26,7 +26,7 @@ const rows = await db.select().from(users).where(eq(users.id, ann.id)).limit(10)
 npm install drizzle-firebird drizzle-orm node-firebird
 ```
 
-`drizzle-orm` and `node-firebird` (2.22.1 or later) are peer dependencies.
+`drizzle-orm` and `node-firebird` (2.22.1 or later) are peer dependencies. The package works with both `import` and `require()`.
 
 ## Connecting
 

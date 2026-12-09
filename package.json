@@ -1,6 +1,6 @@
 {
   "name": "drizzle-firebird",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Drizzle ORM driver for Firebird, built on node-firebird",
   "keywords": [
     "drizzle",

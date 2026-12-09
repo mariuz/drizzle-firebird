@@ -40,3 +40,6 @@ export {
 	uniqueIndex,
 	varchar,
 } from 'drizzle-orm/pg-core';
+export { migrate, readMigrations } from './migrator.js';
+export type { FirebirdMigration, FirebirdMigrationConfig } from './migrator.js';
+export { splitStatements } from './sql-splitter.js';

@@ -26,7 +26,7 @@ const rows = await db.select().from(users).where(eq(users.id, ann.id)).limit(10)
 npm install drizzle-firebird drizzle-orm node-firebird
 ```
 
-`drizzle-orm` and `node-firebird` are peer dependencies.
+`drizzle-orm` and `node-firebird` (2.22.1 or later) are peer dependencies.
 
 ## Connecting
 
@@ -171,7 +171,6 @@ Binary BLOBs are read into `Buffer`s before the rows are returned.
 - **No migrations / drizzle-kit.** drizzle-kit has no Firebird dialect. Write DDL yourself (`db.execute(sql\`create table …\`)` or isql). `db.migrate` throws.
 - **No relational queries** (`db.query.users.findMany({ with: … })`): they rely on PostgreSQL JSON functions and `LATERAL`.
 - Not supported by Firebird, and rejected with a clear error: `onConflictDoNothing/DoUpdate` (use `UPDATE OR INSERT` / `MERGE` through `sql`), `UPDATE … FROM`, `INTERSECT`/`EXCEPT`, `DISTINCT ON`, `FOR SHARE`, `WITH … INSERT`. NOWAIT is a transaction option (`{ wait: false }`).
-- **`.for('update')` currently returns no rows**: node-firebird (≤ 2.22) only fetches results for plain `SELECT` statements, not `SELECT … FOR UPDATE` (statement type `isc_info_sql_stmt_select_for_upd`). The SQL is correct and the lock is taken; the fix belongs in node-firebird.
 - `RETURNING` on an `UPDATE`/`DELETE` that touches more than one row needs Firebird 5. (Multi-row *inserts* with `returning()` work on every version, since each row is its own statement.)
 - Untyped parameters in a select list (`select ? from …`) fail with "Data type unknown"; wrap them in `cast(… as …)`.
 - `BIGINT`/`INT128` beyond 2^53 lose precision unless the connection uses node-firebird's `numericMode: 'safe'` or `'string'`.

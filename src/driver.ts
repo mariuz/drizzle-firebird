@@ -4,7 +4,13 @@ import { DefaultLogger, type Logger } from 'drizzle-orm/logger';
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import type { Casing } from 'drizzle-orm/utils';
 import { FirebirdDialect, type FirebirdIdentifierCase } from './dialect.js';
-import { FirebirdSession, type FirebirdClient, type FirebirdQueryResultHKT } from './session.js';
+import {
+	FirebirdSession,
+	type FirebirdClient,
+	type FirebirdQueryResultHKT,
+	type FirebirdTransaction,
+	type FirebirdTransactionConfig,
+} from './session.js';
 
 export interface FirebirdDrizzleConfig {
 	logger?: boolean | Logger;
@@ -15,6 +21,17 @@ export interface FirebirdDrizzleConfig {
 
 export class FirebirdDatabase extends PgDatabase<FirebirdQueryResultHKT> {
 	static override readonly [entityKind]: string = 'FirebirdDatabase';
+
+	/**
+	 * Run `transaction` in a Firebird transaction: committed when it resolves, rolled back when it throws.
+	 * `config` takes drizzle's isolationLevel/accessMode plus node-firebird's TransactionOptions (wait, waitTimeout, …).
+	 */
+	override transaction<T>(
+		transaction: (tx: FirebirdTransaction<Record<string, never>, Record<string, never>>) => Promise<T>,
+		config?: FirebirdTransactionConfig,
+	): Promise<T> {
+		return super.transaction(transaction as (tx: unknown) => Promise<T>, config);
+	}
 }
 
 export type FirebirdDatabaseWithClient<TClient extends FirebirdClient = FirebirdClient> = FirebirdDatabase & {

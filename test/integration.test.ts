@@ -245,6 +245,18 @@ describe('transactions', () => {
 		).rejects.toThrow();
 	});
 
+	it('locks rows with .for(\'update\')', async () => {
+		const [ann] = await db.insert(users).values({ name: 'Ann' }).returning();
+		await db.transaction(async (tx) => {
+			const locked = await tx.select({ id: users.id, name: users.name }).from(users).where(eq(users.id, ann!.id)).for('update');
+			expect(locked).toEqual([{ id: ann!.id, name: 'Ann' }]);
+			// a second, no-wait transaction cannot touch the locked row
+			await expect(
+				db.transaction(async (other) => other.update(users).set({ city: 'x' }).where(eq(users.id, ann!.id)), { wait: false }),
+			).rejects.toThrow(/lock conflict|conflicts with concurrent update|deadlock/i);
+		});
+	});
+
 	it('keeps multi-row inserts inside the surrounding transaction', async () => {
 		await expect(
 			db.transaction(async (tx) => {

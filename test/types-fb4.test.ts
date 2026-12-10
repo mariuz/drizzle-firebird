@@ -15,7 +15,7 @@ import {
 	varchar,
 	type FirebirdDatabaseWithClient,
 } from '../src/index.js';
-import { attachOrCreate, connection, nodeWasm } from './setup.js';
+import { attachOrCreate, connection } from './setup.js';
 
 const tokens = firebirdTable('tokens', {
 	id: uuid('id').primaryKey().$defaultFn(() => randomUUID()),
@@ -89,8 +89,7 @@ describe('uuid (all versions)', () => {
 
 describe('Firebird 4+ types', () => {
 	it('round-trips INT128, DECFLOAT and time-zone types', async (ctx) => {
-		// node-firebird's wasm backend returns time-zone values as strings before hgourvest/node-firebird#469
-		if (major < 4 || nodeWasm) ctx.skip();
+		if (major < 4) ctx.skip();
 		const at = new Date('2026-01-02T03:04:05.678Z');
 		const value = {
 			id: 1,

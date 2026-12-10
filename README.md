@@ -17,7 +17,7 @@ const [ann] = await db.insert(users).values({ name: 'Ann' }).returning();
 const rows = await db.select().from(users).where(eq(users.id, ann.id)).limit(10);
 ```
 
-> **Status: early (0.x).** The core query builder works and is tested against Firebird 3, 4, 5 and 6 (snapshot).
+> **Status: early (0.x).** The core query builder works and is tested against Firebird 3, 4, 5 and 6 (snapshot), and in-process on [firebird-wasm](#embedded-firebird-in-webassembly-no-server).
 > drizzle-kit (schema diffing and DDL generation) is not supported yet; SQL migrations run with [`migrate()`](#migrations). See [Limitations](#limitations).
 
 ## Install
@@ -54,6 +54,31 @@ const db = drizzle(Firebird.pool(5, options));
 When you create the attachment yourself, set **`blobAsText: true`** so `BLOB SUB_TYPE TEXT` columns (including `text()` and `json()`) arrive as strings.
 
 `db.$client` is the underlying node-firebird `Database` or pool (call `db.$client.destroy()` / `detach()` to close it).
+
+### Embedded Firebird in WebAssembly (no server)
+
+[`firebird-wasm`](https://www.npmjs.com/package/firebird-wasm) is the Firebird 6 engine compiled to WebAssembly. Through node-firebird's `wasm: true` it runs inside your Node.js process, the way [PGlite](https://orm.drizzle.team/docs/connect-pglite) runs PostgreSQL. You don't need a server, a client library or a native addon:
+
+```sh
+npm install drizzle-firebird drizzle-orm node-firebird firebird-wasm
+```
+
+```ts
+import { drizzle } from 'drizzle-firebird';
+
+// in memory, gone when the last connection closes
+const db = drizzle({ connection: { wasm: true, database: 'memory://app' } });
+
+// or a local .fdb file, created on first use and saved after every commit
+const db = drizzle({ connection: { wasm: true, database: './data/app.fdb' } });
+```
+
+Everything else is the same API: queries, relational queries, upserts, batches, transactions and savepoints, `migrate()` and `iterate()`. The test suite runs on it in CI. That makes it a good fit for test suites (an in-memory database per test file, no Docker), CLIs, Electron/desktop apps and local caches. `.fdb` files move between it and a Firebird 6 server. See [examples/wasm.ts](examples/wasm.ts) and node-firebird's [WASM guide](https://github.com/hgourvest/node-firebird/blob/master/docs/WASM.md) for persistence modes (`wasmPersist`) and concurrency (one writer at a time per database, like SQLite).
+
+Differences from a server, all from node-firebird's wasm backend for now:
+- `iterate()` reads the result whole and then yields its rows, because the backend has no cursor streaming.
+- `TIMESTAMP`/`TIME WITH TIME ZONE` values arrive as strings, not `Date`s.
+- The `searchPath` / `defaultSchema` connection options are not applied.
 
 ## Schema
 
@@ -349,6 +374,7 @@ The overhead column is the median of paired differences (each drizzle run minus 
 npm install
 docker compose up -d                 # Firebird 3, 4, 5 and 6 on ports 33053, 33054, 33055, 33056
 FIREBIRD_PORT=33055 npm test         # unit + integration tests
+FIREBIRD_WASM=1 npm test             # the same tests in-process on firebird-wasm, no server
 npm run test:unit                    # SQL generation only, no server needed
 npm run typecheck && npm run build
 FIREBIRD_PORT=33055 npm run bench -- --markdown   # benchmark against plain node-firebird

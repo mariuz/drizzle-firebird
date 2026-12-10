@@ -218,7 +218,13 @@ function partitioned(
 ) {
 	const order = orderBy.length ? orderBy : partitionBy;
 	const rowNumber = sql<number>`row_number() over (partition by ${sql.join(partitionBy, sql`, `)} order by ${sql.join(order, sql`, `)})`.as(`${HIDDEN}rn`);
-	const inner = runner.select({ ...selection, [`${HIDDEN}rn`]: rowNumber }).from(table).where(where).as(`${HIDDEN}q`);
+	// Every field gets its own alias: a column the user selected can also be a
+	// hidden join key, and a derived table cannot name a column twice.
+	const innerSelection: Record<string, unknown> = { [`${HIDDEN}rn`]: rowNumber };
+	for (const [index, [key, value]] of Object.entries(selection).entries()) {
+		innerSelection[key] = is(value, Column) ? sql`${value}`.mapWith(value).as(`${HIDDEN}c${index}`) : value;
+	}
+	const inner = runner.select(innerSelection).from(table).where(where).as(`${HIDDEN}q`);
 	const outerSelection: Record<string, unknown> = {};
 	for (const key of Object.keys(selection)) outerSelection[key] = inner[key];
 	const rn = inner[`${HIDDEN}rn`];

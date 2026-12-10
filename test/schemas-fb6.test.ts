@@ -3,7 +3,7 @@ import * as Firebird from 'node-firebird';
 import { eq, relations, sql } from 'drizzle-orm';
 import { drizzle, excluded, firebirdSchema, firebirdTable, integer, varchar, type FirebirdDatabaseWithClient } from '../src/index.js';
 import { migrate } from '../src/migrator.js';
-import { attachOrCreate, connection } from './setup.js';
+import { attachOrCreate, connection, wasm } from './setup.js';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -97,7 +97,8 @@ describe('Firebird 6 schemas', () => {
 	});
 
 	it('resolves unqualified tables through the search path', async (ctx) => {
-		if (major < 6) ctx.skip();
+		// node-firebird's wasm backend does not apply the searchPath option yet
+		if (major < 6 || wasm) ctx.skip();
 		const scoped = await attachOrCreate({ ...options, searchPath: ['ARCHIVE', 'PUBLIC'] } as Firebird.Options);
 		try {
 			await scoped.queryAsync('insert into archive.orders (id, total) values (20, 42)');

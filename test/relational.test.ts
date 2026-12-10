@@ -170,6 +170,13 @@ describe('db.query', () => {
 			with: { posts: { columns: { title: true }, orderBy: (p, { asc }) => asc(p.id), limit: 1, offset: 1 } },
 		});
 		expect(skipped!.posts).toEqual([{ title: 'A2' }]);
+
+		// all columns, including the join key the relation also needs
+		const latest = await db.query.users.findFirst({
+			where: (u, { eq }) => eq(u.id, 1),
+			with: { posts: { orderBy: (p, { desc }) => desc(p.id), limit: 1 } },
+		});
+		expect(latest!.posts).toEqual([{ id: 12, authorId: 1, title: 'A3', createdAt: at(3) }]);
 	});
 
 	it('follows one relations and self references', async () => {

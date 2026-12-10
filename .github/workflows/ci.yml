@@ -41,3 +41,24 @@ jobs:
       - run: npm test
         env:
           FIREBIRD_PORT: 3050
+
+  wasm:
+    # The whole suite in-process on the Firebird engine compiled to
+    # WebAssembly (node-firebird's `wasm: true`, firebird-wasm): no server.
+    name: Node ${{ matrix.node }} / firebird-wasm
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['20', '22']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm test
+        env:
+          FIREBIRD_WASM: '1'
+      - run: npx tsx examples/wasm.ts

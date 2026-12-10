@@ -276,9 +276,17 @@ export class FirebirdPreparedQuery<T extends PreparedQueryConfig> extends PgPrep
 			throw new Error('drizzle-firebird: iterate() supports single statements (selects), not multi-row inserts');
 		}
 		const params = fillPlaceholders(this.firebirdQuery.params, placeholderValues);
-		this.logger.logQuery(this.firebirdQuery.sql, params);
 		const pooled = isPool(this.client) ? await this.client.getAsync() : undefined;
 		const executor = (pooled ?? this.client) as Firebird.Database | Firebird.Transaction;
+		if (typeof executor.queryStream !== 'function') {
+			// Backends without cursors streaming (firebird-wasm): read the result
+			// whole, then hand it out row by row.
+			await pooled?.detachAsync();
+			const rows = (await this.execute(placeholderValues)) as unknown[];
+			yield* rows;
+			return;
+		}
+		this.logger.logQuery(this.firebirdQuery.sql, params);
 		try {
 			const arrayMode = !!this.fields || !!this.customResultMapper;
 			const stream = executor.queryStream(this.firebirdQuery.sql, params as Firebird.QueryParams, { asObject: !arrayMode });

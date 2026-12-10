@@ -4,8 +4,10 @@
  *   generate  schema → snapshot → diff against the last snapshot → migration
  *   pull      database → snapshot → TypeScript schema
  *   migrate   apply the migrations folder (same as migrate() from drizzle-firebird)
+ *   push      schema → database directly, without migration files
+ *   check     migrations folder consistent, and nothing left to generate
  */
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import * as Firebird from 'node-firebird';
 import { FirebirdDialect } from '../dialect.js';
@@ -13,14 +15,21 @@ import { drizzle } from '../driver.js';
 import { migrate as migrateFolder } from '../migrator.js';
 import { generateSchemaSource } from './codegen.js';
 import { importModules, schemaFiles, type FirebirdKitConfig } from './config.js';
-import { diffSnapshots } from './diff.js';
+import { diffSnapshots, renameCandidates, type FirebirdColumnRename } from './diff.js';
 import { readJournal, readLatestSnapshot, writeMigration } from './files.js';
 import { introspect } from './introspect.js';
-import { fromSchema, type FirebirdSnapshot } from './snapshot.js';
+import { EMPTY_SNAPSHOT_ID, fromSchema, type FirebirdSnapshot } from './snapshot.js';
 
 export { defineConfig, loadConfig, type FirebirdKitConfig } from './config.js';
 export { generateSchemaSource, type FirebirdCodegenOptions } from './codegen.js';
-export { columnDefinition, diffSnapshots, type FirebirdDiff } from './diff.js';
+export {
+	columnDefinition,
+	diffSnapshots,
+	renameCandidates,
+	type FirebirdColumnRename,
+	type FirebirdDiff,
+	type FirebirdDiffOptions,
+} from './diff.js';
 export { readJournal, readLatestSnapshot, writeMigration, type FirebirdJournal } from './files.js';
 export { introspect, type FirebirdIntrospectionQuery, type FirebirdIntrospection } from './introspect.js';
 export * from './snapshot.js';
@@ -37,6 +46,51 @@ export async function schemaSnapshot(config: FirebirdKitConfig, base = process.c
 	return fromSchema(modules, { identifierCase: config.identifierCase, casing: config.casing });
 }
 
+/**
+ * Decides which dropped + added columns are renames. Gets, per table, the
+ * columns only in the old and only in the new snapshot; returns the renames.
+ * The CLI asks; without one, there are no renames.
+ */
+export type FirebirdRenameResolver = (
+	candidates: Array<{ table: string; removed: string[]; added: string[] }>,
+) => FirebirdColumnRename[] | Promise<FirebirdColumnRename[]>;
+
+export interface FirebirdDiffRequest {
+	/** Renames known in advance (`--rename`). */
+	renames?: FirebirdColumnRename[];
+	/** Asked about the dropped + added columns that `renames` does not cover. */
+	resolveRenames?: FirebirdRenameResolver;
+}
+
+async function resolveRenames(prev: FirebirdSnapshot, next: FirebirdSnapshot, request: FirebirdDiffRequest): Promise<FirebirdColumnRename[]> {
+	const given = (request.renames ?? []).map((r) => matchRename(prev, next, r));
+	const covered = new Set(given.flatMap((r) => [`${r.table}\0-${r.from}`, `${r.table}\0+${r.to}`]));
+	const open = renameCandidates(prev, next)
+		.map((c) => ({
+			table: c.table,
+			removed: c.removed.filter((n) => !covered.has(`${c.table}\0-${n}`)),
+			added: c.added.filter((n) => !covered.has(`${c.table}\0+${n}`)),
+		}))
+		.filter((c) => c.removed.length && c.added.length);
+	const asked = open.length && request.resolveRenames ? await request.resolveRenames(open) : [];
+	return [...given, ...asked];
+}
+
+/** A `--rename` as the user wrote it (any case, schema name or stored name) → snapshot names. */
+function matchRename(prev: FirebirdSnapshot, next: FirebirdSnapshot, rename: FirebirdColumnRename): FirebirdColumnRename {
+	const find = (names: string[], wanted: string, what: string) => {
+		const hit = names.find((n) => n === wanted) ?? names.find((n) => n.toUpperCase() === wanted.toUpperCase());
+		if (!hit) throw new Error(`drizzle-firebird kit: --rename: ${what} ${wanted} not found`);
+		return hit;
+	};
+	const table = find(Object.keys(next.tables).filter((k) => k in prev.tables), rename.table, 'table');
+	return {
+		table,
+		from: find(Object.keys(prev.tables[table]!.columns), rename.from, `column ${table}.`),
+		to: find(Object.keys(next.tables[table]!.columns), rename.to, `column ${table}.`),
+	};
+}
+
 export interface GenerateResult {
 	/** Undefined when the schema matches the last snapshot. */
 	file?: string;
@@ -45,7 +99,10 @@ export interface GenerateResult {
 }
 
 /** Write a migration for what changed in the schema since the last one. */
-export async function generate(config: FirebirdKitConfig, options: { base?: string; name?: string; custom?: boolean } = {}): Promise<GenerateResult> {
+export async function generate(
+	config: FirebirdKitConfig,
+	options: { base?: string; name?: string; custom?: boolean } & FirebirdDiffRequest = {},
+): Promise<GenerateResult> {
 	const base = options.base ?? process.cwd();
 	const out = outDir(config, base);
 	const prev = readLatestSnapshot(out);
@@ -54,7 +111,8 @@ export async function generate(config: FirebirdKitConfig, options: { base?: stri
 		return { file: written.file, statements: [], warnings: [] };
 	}
 	const next = await schemaSnapshot(config, base);
-	const { statements, warnings } = diffSnapshots(prev, next);
+	const renames = await resolveRenames(prev, next, options);
+	const { statements, warnings } = diffSnapshots(prev, next, { renames });
 	if (!statements.length) return { statements, warnings };
 	const written = writeMigration(out, statements, next, { name: options.name, prevId: prev.id });
 	return { file: written.file, statements, warnings };
@@ -65,6 +123,10 @@ function connectionOptions(config: FirebirdKitConfig): Firebird.Options {
 	if (!c) throw new Error('drizzle-firebird kit: dbCredentials is missing from the config');
 	const options = typeof c === 'string' ? Firebird.parseConnectionUri(c) : (c as Firebird.Options);
 	return { blobAsText: true, ...options };
+}
+
+async function introspectDatabase(config: FirebirdKitConfig, db: Firebird.Database) {
+	return introspect((text) => db.queryAsync(text) as Promise<Array<Record<string, unknown>>>, { exclude: [storedMigrationsTable(config)] });
 }
 
 async function withAttachment<T>(config: FirebirdKitConfig, work: (db: Firebird.Database) => Promise<T>): Promise<T> {
@@ -95,9 +157,7 @@ export interface PullResult {
  */
 export async function pull(config: FirebirdKitConfig, options: { base?: string; file?: string } = {}): Promise<PullResult> {
 	const base = options.base ?? process.cwd();
-	const { snapshot, warnings } = await withAttachment(config, (db) =>
-		introspect((text) => db.queryAsync(text) as Promise<Array<Record<string, unknown>>>, { exclude: [storedMigrationsTable(config)] }),
-	);
+	const { snapshot, warnings } = await withAttachment(config, (db) => introspectDatabase(config, db));
 	const code = generateSchemaSource(snapshot, { identifierCase: config.identifierCase });
 	const schema = Array.isArray(config.schema) ? config.schema[0] : config.schema;
 	const target = options.file
@@ -125,4 +185,77 @@ export async function migrate(config: FirebirdKitConfig, options: { base?: strin
 		const applied = await migrateFolder(db, { migrationsFolder: out, migrationsTable: config.migrationsTable });
 		return applied.map((m) => m.name);
 	});
+}
+
+export interface PushResult {
+	statements: string[];
+	warnings: string[];
+	/** False when nothing was run: no changes, or `confirm` said no. */
+	applied: boolean;
+}
+
+/**
+ * Change the database to match the schema directly, without migration files:
+ * for prototyping and local databases. Each statement commits on its own.
+ * `confirm` sees the statements and warnings first; without it, they run.
+ */
+export async function push(
+	config: FirebirdKitConfig,
+	options: { base?: string; confirm?: (statements: string[], warnings: string[]) => boolean | Promise<boolean> } & FirebirdDiffRequest = {},
+): Promise<PushResult> {
+	const next = await schemaSnapshot(config, options.base ?? process.cwd());
+	return withAttachment(config, async (db) => {
+		const { snapshot: current, major, warnings: readWarnings } = await introspectDatabase(config, db);
+		const renames = await resolveRenames(current, next, options);
+		const { statements, warnings } = diffSnapshots(current, next, { renames });
+		const all = [
+			...readWarnings,
+			// the server is known here: version notes that apply are kept, the others dropped
+			...warnings.filter((w) => !(major >= 4 && /needs Firebird 4 or later/.test(w))),
+		];
+		if (!statements.length || (options.confirm && !(await options.confirm(statements, all)))) {
+			return { statements, warnings: all, applied: false };
+		}
+		for (const statement of statements) await db.queryAsync(statement);
+		return { statements, warnings: all, applied: true };
+	});
+}
+
+export interface CheckResult {
+	/** Inconsistencies in the migrations folder. */
+	problems: string[];
+	/** Statements `generate` would write now (the schema has changes not in a migration). */
+	pending: string[];
+}
+
+/** Check the migrations folder (journal, files, snapshot chain) and that the schema has no ungenerated changes. */
+export async function check(config: FirebirdKitConfig, options: { base?: string } = {}): Promise<CheckResult> {
+	const base = options.base ?? process.cwd();
+	const out = outDir(config, base);
+	const problems: string[] = [];
+	const journal = readJournal(out);
+	let prevId = EMPTY_SNAPSHOT_ID;
+	const tags = new Set<string>();
+	journal.entries.forEach((entry, i) => {
+		if (entry.idx !== i) problems.push(`journal entry ${entry.tag}: idx ${entry.idx}, expected ${i}`);
+		if (tags.has(entry.tag)) problems.push(`journal entry ${entry.tag} appears twice`);
+		tags.add(entry.tag);
+		if (!existsSync(join(out, `${entry.tag}.sql`))) problems.push(`${entry.tag}.sql is missing`);
+		const snapshotFile = join(out, 'meta', `${String(entry.idx).padStart(4, '0')}_snapshot.json`);
+		if (!existsSync(snapshotFile)) {
+			problems.push(`meta/${String(entry.idx).padStart(4, '0')}_snapshot.json is missing`);
+			return;
+		}
+		const snapshot = JSON.parse(readFileSync(snapshotFile, 'utf8')) as FirebirdSnapshot;
+		if (snapshot.dialect !== 'firebird') problems.push(`${entry.tag}: snapshot is not a drizzle-firebird snapshot`);
+		if (snapshot.prevId !== prevId) {
+			problems.push(`${entry.tag}: snapshot follows ${snapshot.prevId}, not the previous migration's ${prevId} (migrations generated in parallel branches?)`);
+		}
+		prevId = snapshot.id;
+	});
+	let pending: string[] = [];
+	if (!problems.length) {
+		pending = diffSnapshots(readLatestSnapshot(out), await schemaSnapshot(config, base)).statements;
+	}
+	return { problems, pending };
 }

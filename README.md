@@ -355,7 +355,7 @@ SET TERM ; ^
 
 ### Generating migrations: the `drizzle-firebird` CLI
 
-drizzle-kit has no Firebird dialect, so drizzle-firebird ships its own small CLI. It covers drizzle-kit's `generate`, `pull` and `migrate`:
+drizzle-kit has no Firebird dialect, so drizzle-firebird ships its own CLI. It covers drizzle-kit's `generate`, `migrate`, `pull`, `push` and `check`:
 
 ```ts
 // drizzle-firebird.config.ts
@@ -373,14 +373,25 @@ export default defineConfig({
 npx drizzle-firebird generate --name add_email   # drizzle/0001_add_email.sql from what changed in the schema
 npx drizzle-firebird migrate                     # apply it (same as migrate() above)
 npx drizzle-firebird pull                        # write the database's tables as a schema module
+npx drizzle-firebird push                        # change the database to match the schema, no migration files
+npx drizzle-firebird check                       # fails if the migrations folder is inconsistent or behind the schema
 ```
 
-- **generate** compares your schema with the snapshot of the last migration (`drizzle/meta/*.json`) and writes the DDL in drizzle-kit's layout: tables, columns (type, `NOT NULL`, default, identity), primary keys, unique constraints, foreign keys, indexes (descending, partial on Firebird 5), checks, and Firebird 6 schemas. It prints warnings for anything that can lose data. **Read the SQL before you apply it:** a renamed table or column comes out as a drop and an add, so rewrite it as `ALTER TABLE … ALTER COLUMN … TO …` to keep the data. `--custom` writes an empty migration to fill in by hand (triggers, procedures, data fixes).
-- **pull** reads the system tables and writes the schema module (the config's `schema` file, or `--out`). When the migrations folder is empty it also records a baseline, so the next `generate` only holds what you change after that. Computed columns and expression indexes are left out with a warning.
+- **generate** compares your schema with the snapshot of the last migration (`drizzle/meta/*.json`) and writes the DDL in drizzle-kit's layout. It prints warnings for anything that can lose data; read the SQL before you apply it. `--custom` writes an empty migration to fill in by hand (triggers, procedures, data fixes). It covers:
+  - tables, and Firebird 6 schemas
+  - columns: type, `NOT NULL`, default
+  - identity columns, with `startWith` / `increment`
+  - computed columns (`` .generatedAlwaysAs(sql`…`) ``, which Firebird computes on read)
+  - primary keys, unique constraints, foreign keys and checks
+  - indexes: descending, partial on Firebird 5, and expression indexes (`` index('users_email_lower').on(sql`lower(${t.email})`) ``, with a trailing `desc` inside the `sql` for a descending one)
+- **Renamed columns:** when a table loses some columns and gains others, the CLI asks whether any were renamed. Off a terminal, pass `--rename users.name=full_name` (repeatable). A rename becomes `ALTER COLUMN … TO …`, so the data stays. Firebird won't rename a column that a key, foreign key, check or computed column uses, so those are dropped before the rename and recreated after it. Firebird can't rename tables: a renamed table is generated as a drop and a create, with a warning.
+- **Identity changes:** switching between `ALWAYS` and `BY DEFAULT`, changing `INCREMENT BY`, or removing the identity uses Firebird 4 syntax. Turning an existing column into an identity column isn't possible in Firebird, so it's reported, not generated. On Firebird 3, `START WITH n` starts the counter at n + 1.
+- **pull** reads the system tables and writes the schema module (the config's `schema` file, or `--out`). When the migrations folder is empty, it also records a baseline, so the next `generate` holds only what you change after that.
+- **push** compares the schema with the database itself, shows the statements and asks before running them (`--force` skips the question). Use it for prototypes and local databases; it writes no migration files.
+- **check** verifies the journal, the SQL files and the snapshot chain, which catches migrations generated on two branches. It also fails when the schema has changes that no migration holds yet, which is useful in CI.
 - Schema files written in TypeScript are loaded with [esbuild](https://esbuild.github.io) (`npm i -D esbuild`). On Node 22.18 and later, files that need no transpiling also load without it.
 - Names drizzle derives (`users_email_unique`, foreign key names, …) are shortened to Firebird 3's 31-character limit, with a hash suffix so they stay stable.
-- Not generated: identity changes, generated (computed) columns, expression indexes. Change those with `--custom`.
-- The same steps are functions in `drizzle-firebird/kit` (`generate`, `pull`, `migrate`, `diffSnapshots`, `introspect`, `generateSchemaSource`), for your own tooling.
+- The same steps are functions in `drizzle-firebird/kit` (`generate`, `pull`, `push`, `check`, `migrate`, `diffSnapshots`, `introspect`, `generateSchemaSource`), for your own tooling.
 
 ## How it works
 
@@ -428,7 +439,7 @@ The overhead column is the median of paired differences (each drizzle run minus 
 
 ## Limitations
 
-- **No drizzle-kit.** drizzle-kit has no Firebird dialect; use the [`drizzle-firebird` CLI](#generating-migrations-the-drizzle-firebird-cli) instead. It has no `push`, `studio` or `check`, and it does not detect renames.
+- **No drizzle-kit.** drizzle-kit has no Firebird dialect; use the [`drizzle-firebird` CLI](#generating-migrations-the-drizzle-firebird-cli) instead. It has no `studio`; views, sequences, triggers and procedures go in `--custom` migrations.
 - Not supported by Firebird, and rejected with a clear error: upserts on `insert … select`, `UPDATE … FROM`, `INTERSECT`/`EXCEPT`, `DISTINCT ON`, `FOR SHARE`, `WITH … INSERT`. NOWAIT is a transaction option (`{ wait: false }`).
 - `RETURNING` on an `UPDATE`/`DELETE` that touches more than one row needs Firebird 5. (Multi-row *inserts* with `returning()` work on every version, since each row is its own statement.)
 - Untyped parameters in a select list (`select ? from …`) fail with "Data type unknown"; wrap them in `cast(… as …)`.

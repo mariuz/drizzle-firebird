@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import * as Firebird from 'node-firebird';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { sql } from 'drizzle-orm';
 import {
@@ -33,7 +33,7 @@ import {
 } from '../src/index.js';
 import { generateSchemaSource } from '../src/kit/codegen.js';
 import { diffSnapshots } from '../src/kit/diff.js';
-import { generate } from '../src/kit/index.js';
+import { check as checkMigrations, generate, push } from '../src/kit/index.js';
 import { readMigrations } from '../src/migrator.js';
 import { introspect } from '../src/kit/introspect.js';
 import { canonicalType, fromSchema, shortName, type FirebirdSnapshot } from '../src/kit/snapshot.js';
@@ -83,9 +83,14 @@ function v1() {
 		bio: text('bio'),
 		meta: json('meta'),
 		createdAt: timestamp('created_at').notNull().default(sql`current_timestamp`),
-	}, (t) => [index('authors_email_idx').on(t.email), check('authors_score_chk', sql`${t.score} >= 0`)]);
+		nameUpper: varchar('name_upper', { length: 50 }).generatedAlwaysAs(sql`upper("NAME")`),
+	}, (t) => [
+		index('authors_email_idx').on(t.email),
+		index('authors_lower_email_idx').on(sql`lower(${t.email})`),
+		check('authors_score_chk', sql`${t.score} >= 0`),
+	]);
 	const books = firebirdTable('books', {
-		id: integer('id').primaryKey().generatedByDefaultAsIdentity(),
+		id: integer('id').primaryKey().generatedByDefaultAsIdentity({ startWith: 100 }),
 		authorId: integer('author_id').notNull().references(() => authors.id, { onDelete: 'cascade' }),
 		title: varchar('title', { length: 200 }).notNull().default('untitled'),
 		pages: smallint('pages'),
@@ -97,7 +102,11 @@ function v1() {
 		code: char('code', { length: 4 }),
 		cover: blob('cover'),
 		isbn: uuid('isbn'),
-	}, (t) => [uniqueIndex('books_title_uq').on(t.authorId, t.title), index('books_pub_idx').on(t.published.desc())]);
+	}, (t) => [
+		uniqueIndex('books_title_uq').on(t.authorId, t.title),
+		index('books_pub_idx').on(t.published.desc()),
+		index('books_upper_title_idx').on(sql`upper(${t.title}) desc`),
+	]);
 	const tags = firebirdTable('book_tags', {
 		bookId: integer('book_id').notNull(),
 		tag: varchar('tag', { length: 30 }).notNull(),
@@ -131,13 +140,17 @@ describe('kit: snapshot from a schema', () => {
 	it('names everything as the dialect quotes it', () => {
 		const { tables } = fromSchema(v1());
 		const authors = tables.AUTHORS!;
-		expect(Object.keys(authors.columns)).toEqual(['ID', 'NAME', 'EMAIL', 'ACTIVE', 'SCORE', 'BIO', 'META', 'CREATED_AT']);
+		expect(Object.keys(authors.columns)).toEqual(['ID', 'NAME', 'EMAIL', 'ACTIVE', 'SCORE', 'BIO', 'META', 'CREATED_AT', 'NAME_UPPER']);
 		expect(authors.columns.ID).toEqual({ name: 'ID', type: 'INTEGER', notNull: true, identity: 'byDefault' });
 		expect(authors.columns.ACTIVE!.default).toBe('TRUE');
 		expect(authors.columns.CREATED_AT!.default).toBe('current_timestamp');
 		expect(authors.primaryKey).toEqual({ name: 'AUTHORS_PKEY', columns: ['ID'] });
 		expect(authors.checks.AUTHORS_SCORE_CHK!.value).toBe('"SCORE" >= 0');
 		expect(tables.BOOKS!.indexes.BOOKS_PUB_IDX).toEqual({ name: 'BOOKS_PUB_IDX', columns: ['PUBLISHED'], unique: false, descending: true });
+		expect(authors.columns.NAME_UPPER).toEqual({ name: 'NAME_UPPER', type: 'VARCHAR(50)', notNull: false, generated: 'upper("NAME")' });
+		expect(authors.indexes.AUTHORS_LOWER_EMAIL_IDX).toEqual({ name: 'AUTHORS_LOWER_EMAIL_IDX', columns: [], expression: 'lower("EMAIL")', unique: false, descending: false });
+		expect(tables.BOOKS!.indexes.BOOKS_UPPER_TITLE_IDX).toMatchObject({ expression: 'upper("TITLE")', descending: true });
+		expect(tables.BOOKS!.columns.ID).toMatchObject({ identity: 'byDefault', identityStart: 100 });
 		expect(Object.values(tables.BOOK_TAGS!.foreignKeys)[0]).toMatchObject({ columns: ['BOOK_ID'], tableTo: 'BOOKS', columnsTo: ['ID'], onDelete: 'cascade' });
 	});
 });
@@ -163,6 +176,9 @@ describe('kit: generate, apply, introspect', () => {
 		expect(source).toContain("export const authors = firebirdTable('authors', {");
 		expect(source).toContain("id: integer('id').primaryKey().generatedByDefaultAsIdentity(),");
 		expect(source).toContain("active: boolean('active').notNull().default(true),");
+		expect(source).toContain("nameUpper: varchar('name_upper', { length: 50 }).generatedAlwaysAs(sql`upper(\"NAME\")`),");
+		expect(source).toContain("index('books_upper_title_idx').on(sql`UPPER(\"TITLE\") desc`)".replace('UPPER', 'upper'));
+		expect(source).toContain('generatedByDefaultAsIdentity({ startWith: 100 })');
 		expect(source).toContain("foreignKey({ name: 'books_author_id_authors_id_fk', columns: [t.authorId], foreignColumns: [authors.id] }).onDelete('cascade')");
 		const pulled = fromSchema(await load(source));
 		expect(structure(pulled)).toEqual(structure(snapshot));
@@ -177,19 +193,97 @@ describe('kit: generate, apply, introspect', () => {
 			email: varchar('email', { length: 120 }).notNull().default(''), // not null + default
 			active: boolean('active').notNull().default(false), // other default
 			score: numeric('score', { precision: 10, scale: 2 }), // default dropped
-			bio: text('bio'),
+			biography: text('biography'), // renamed from bio
 			meta: json('meta'),
 			createdAt: timestamp('created_at').notNull().default(sql`current_timestamp`),
+			nameUpper: varchar('name_upper', { length: 80 }).generatedAlwaysAs(sql`upper(trim("NAME"))`), // type + expression
 			country: char('country', { length: 2 }), // added
-		}, (t) => [index('authors_country_idx').on(t.country), check('authors_score_chk', sql`${t.score} >= 1`)]);
+			initials: varchar('initials', { length: 2 }).generatedAlwaysAs(sql`substring("NAME" from 1 for 2)`), // added, computed
+		}, (t) => [
+			index('authors_country_idx').on(t.country),
+			index('authors_lower_email_idx').on(sql`upper(${t.email})`), // other expression
+			check('authors_score_chk', sql`${t.score} >= 1`),
+		]);
+		await attachment.queryAsync(`insert into authors (name, email, bio) values ('ann', 'ann@example.com', 'kept across the rename')`);
 		const prev = await introspect(query);
 		const next = fromSchema({ authors: authors2, books });
-		const { statements, warnings } = diffSnapshots(prev.snapshot, next);
+		const { statements, warnings } = diffSnapshots(prev.snapshot, next, { renames: [{ table: 'AUTHORS', from: 'BIO', to: 'BIOGRAPHY' }] });
 		expect(warnings.join('\n')).toMatch(/Drops tables BOOK_TAGS/);
+		expect(warnings.join('\n')).not.toMatch(/drop \+ add/);
+		expect(statements).toContain('ALTER TABLE "AUTHORS" ALTER COLUMN "BIO" TO "BIOGRAPHY";');
+		expect(statements).toContain('ALTER TABLE "AUTHORS" ALTER COLUMN "NAME_UPPER" TYPE VARCHAR(80) COMPUTED BY (upper(trim("NAME")));');
 		await apply(statements);
+		const [row] = await query(`select biography, initials from authors`);
+		expect(row).toEqual({ BIOGRAPHY: 'kept across the rename', INITIALS: 'an' });
 		const after = await introspect(query);
 		expect(structure(after.snapshot)).toEqual(structure(next));
 		void authors;
+	});
+
+	it('renames columns used by keys, foreign keys, checks and computed columns', async (ctx) => {
+		if (browser) ctx.skip();
+		const tables = (names: { id: string; code: string; k: string; parentId: string }) => {
+			const parent = firebirdTable('rn_parent', {
+				id: integer(names.id).primaryKey(),
+				code: varchar(names.code, { length: 10 }).unique('rn_parent_code_uq'),
+				k: integer(names.k),
+				label: varchar('label', { length: 10 }).generatedAlwaysAs(sql.raw(`upper("${names.code.toUpperCase()}")`)),
+			}, (t) => [check('rn_parent_k_chk', sql`${t.k} > 0`), index('rn_parent_code_idx').on(t.code)]);
+			const child = firebirdTable('rn_child', {
+				id: integer('id').primaryKey(),
+				parentId: integer(names.parentId),
+			}, (t) => [foreignKey({ name: 'rn_child_parent_fk', columns: [t.parentId], foreignColumns: [parent.id] })]);
+			return fromSchema({ parent, child });
+		};
+		const only = (snap: FirebirdSnapshot) => ({ RN_PARENT: snap.tables.RN_PARENT, RN_CHILD: snap.tables.RN_CHILD });
+		const before = tables({ id: 'id', code: 'code', k: 'k', parentId: 'parent_id' });
+		const after = tables({ id: 'pid', code: 'ref', k: 'k2', parentId: 'parent_ref' });
+		const base = await introspect(query);
+		await apply(diffSnapshots({ ...base.snapshot, tables: {} }, before).statements);
+		await apply([`insert into rn_parent (id, code, k) values (1, 'abc', 5)`, `insert into rn_child (id, parent_id) values (10, 1)`]);
+		const renames = [
+			{ table: 'RN_PARENT', from: 'ID', to: 'PID' },
+			{ table: 'RN_PARENT', from: 'CODE', to: 'REF' },
+			{ table: 'RN_PARENT', from: 'K', to: 'K2' },
+			{ table: 'RN_CHILD', from: 'PARENT_ID', to: 'PARENT_REF' },
+		];
+		const { statements, warnings } = diffSnapshots(before, after, { renames });
+		expect(warnings).toEqual([]);
+		expect(statements.filter((x) => /DROP "|ADD "/.test(x))).toEqual([
+			'ALTER TABLE "RN_PARENT" DROP "LABEL";',
+			'ALTER TABLE "RN_PARENT" ADD "LABEL" VARCHAR(10) GENERATED ALWAYS AS (upper("REF"));',
+		]);
+		await apply(statements);
+		expect(only((await introspect(query)).snapshot)).toEqual(only(after));
+		expect(await query('select r.pid, r.ref, r.k2, r.label, c.parent_ref from rn_parent r join rn_child c on c.parent_ref = r.pid')).toEqual([
+			{ PID: 1, REF: 'abc', K2: 5, LABEL: 'ABC', PARENT_REF: 1 },
+		]);
+		await apply(['DROP TABLE "RN_CHILD";', 'DROP TABLE "RN_PARENT";']);
+	});
+
+	it('changes identity columns (Firebird 4+)', async (ctx) => {
+		if (browser || major < 4) ctx.skip();
+		const counters = (identity: (c: any) => any) => fromSchema({ t: firebirdTable('counters', { id: identity(integer('id')), n: integer('n') }) });
+		const base = await introspect(query);
+		const only = (s: FirebirdSnapshot) => ({ ...s, tables: { COUNTERS: s.tables.COUNTERS! } });
+		const steps = [
+			counters((c) => c.generatedByDefaultAsIdentity({ increment: 5 })),
+			counters((c) => c.generatedAlwaysAsIdentity({ increment: 2 })),
+			counters((c) => c.notNull()),
+		];
+		let prev: FirebirdSnapshot = { ...base.snapshot, tables: {} };
+		for (const next of steps) {
+			const { statements } = diffSnapshots(prev, next);
+			await apply(statements);
+			const after = only((await introspect(query)).snapshot);
+			expect(after.tables).toEqual(next.tables);
+			prev = after;
+		}
+		expect(diffSnapshots(steps[0]!, steps[1]!).statements).toEqual([
+			'ALTER TABLE "COUNTERS" ALTER COLUMN "ID" SET GENERATED ALWAYS;',
+			'ALTER TABLE "COUNTERS" ALTER COLUMN "ID" SET INCREMENT BY 2;',
+		]);
+		await apply(['DROP TABLE "COUNTERS";']);
 	});
 
 	it('creates and reads tables in Firebird 6 schemas', async (ctx) => {
@@ -238,5 +332,80 @@ describe('kit: generate writes the drizzle-kit layout', () => {
 		const migrations = readMigrations(join(dir, 'drizzle'));
 		expect(migrations.map((m) => m.name)).toEqual(['0000_init', '0001_add_email']);
 		expect(migrations[0]!.statements).toHaveLength(1);
+
+		// check: consistent and up to date…
+		expect(await checkMigrations(config, { base: dir })).toEqual({ problems: [], pending: [] });
+		// …then a schema change not generated yet…
+		write(", email: varchar('email', { length: 60 })");
+		expect((await checkMigrations(config, { base: dir })).pending).toEqual(['ALTER TABLE "USERS" ALTER COLUMN "EMAIL" TYPE VARCHAR(60);']);
+		// …and a broken snapshot chain
+		const meta = join(dir, 'drizzle', 'meta', '0001_snapshot.json');
+		writeFileSync(meta, readFileSync(meta, 'utf8').replace(/"prevId": "[^"]+"/, '"prevId": "elsewhere"'));
+		expect((await checkMigrations(config, { base: dir })).problems).toEqual([expect.stringMatching(/0001_add_email: snapshot follows elsewhere/)]);
+	});
+
+	it('generates a rename from --rename / a resolver instead of drop + add', async () => {
+		const dir = join(tmp, 'renames');
+		mkdirSync(dir, { recursive: true });
+		const src = JSON.stringify(join(import.meta.dirname, '../src/index.js'));
+		const write = (column: string) =>
+			writeFileSync(
+				join(dir, 'schema.ts'),
+				`import { firebirdTable, integer, varchar } from ${src};\nexport const users = firebirdTable('users', { id: integer('id').primaryKey(), ${column}: varchar('${column}', { length: 20 }) });\n`,
+			);
+		const config = { schema: './schema.ts', out: './drizzle' };
+		write('name');
+		await generate(config, { base: dir });
+		write('full_name');
+		const asked: unknown[] = [];
+		const result = await generate(config, {
+			base: dir,
+			resolveRenames: (candidates) => {
+				asked.push(...candidates);
+				return [{ table: 'USERS', from: 'NAME', to: 'FULL_NAME' }];
+			},
+		});
+		expect(asked).toEqual([{ table: 'USERS', removed: ['NAME'], added: ['FULL_NAME'] }]);
+		expect(result.statements).toEqual(['ALTER TABLE "USERS" ALTER COLUMN "NAME" TO "FULL_NAME";']);
+		write('display_name');
+		const flagged = await generate(config, { base: dir, renames: [{ table: 'users', from: 'full_name', to: 'display_name' }] });
+		expect(flagged.statements).toEqual(['ALTER TABLE "USERS" ALTER COLUMN "FULL_NAME" TO "DISPLAY_NAME";']);
+	});
+});
+
+describe('kit: push', () => {
+	it('changes the database to match the schema, renames included', async (ctx) => {
+		if (browser) ctx.skip();
+		const database = connection.database!.replace(/\.fdb$/, '-push.fdb');
+		const created = await attachOrCreate({ ...connection, database });
+		await created.detachAsync();
+		const dir = join(tmp, 'push');
+		mkdirSync(dir, { recursive: true });
+		const src = JSON.stringify(join(import.meta.dirname, '../src/index.js'));
+		const write = (column: string) =>
+			writeFileSync(
+				join(dir, 'schema.ts'),
+				`import { firebirdTable, integer, varchar } from ${src};\nexport const notes = firebirdTable('notes', { id: integer('id').primaryKey(), ${column}: varchar('${column}', { length: 20 }) });\n`,
+			);
+		const config = { schema: './schema.ts', dbCredentials: { ...connection, database } as Record<string, unknown> };
+		write('body');
+		const shown: string[][] = [];
+		const first = await push(config, { base: dir, confirm: (statements) => (shown.push(statements), true) });
+		expect(first.applied).toBe(true);
+		expect(shown[0]![0]).toMatch(/^CREATE TABLE "NOTES"/);
+		expect((await push(config, { base: dir })).statements).toEqual([]);
+
+		const db = await attachOrCreate({ ...connection, database });
+		try {
+			await db.queryAsync(`insert into notes (id, body) values (1, 'hello')`);
+			write('text_body');
+			const declined = await push(config, { base: dir, confirm: () => false });
+			expect(declined.applied).toBe(false);
+			const renamed = await push(config, { base: dir, renames: [{ table: 'notes', from: 'body', to: 'text_body' }] });
+			expect(renamed.statements).toEqual(['ALTER TABLE "NOTES" ALTER COLUMN "BODY" TO "TEXT_BODY";']);
+			expect(await db.queryAsync('select text_body from notes')).toEqual([{ TEXT_BODY: 'hello' }]);
+		} finally {
+			await db.dropAsync();
+		}
 	});
 });

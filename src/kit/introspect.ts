@@ -86,10 +86,26 @@ function defaultSource(source: string | undefined): string | undefined {
 	return source?.replace(/^\s*default\s+/i, '').trim() || undefined;
 }
 
+/** `(x)` → `x`, when the outer parentheses enclose all of it. */
+function unwrap(source: string): string {
+	const text = source.trim();
+	if (!text.startsWith('(') || !text.endsWith(')')) return text;
+	let depth = 0;
+	let quote: string | undefined;
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i]!;
+		if (quote) {
+			if (ch === quote) quote = undefined;
+		} else if (ch === "'" || ch === '"') quote = ch;
+		else if (ch === '(') depth++;
+		else if (ch === ')' && --depth === 0 && i < text.length - 1) return text;
+	}
+	return text.slice(1, -1).trim();
+}
+
 /** `CHECK (x > 0)` → `x > 0` */
 function checkSource(source: string): string {
-	const body = source.trim().replace(/^check\s*/i, '');
-	return body.startsWith('(') && body.endsWith(')') ? body.slice(1, -1).trim() : body;
+	return unwrap(source.trim().replace(/^check\s*/i, ''));
 }
 
 export interface FirebirdIntrospection {
@@ -124,6 +140,12 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 	};
 
 	const snapshot = emptySnapshot();
+	if (schemas) {
+		for (const r of await query(`select trim(rdb$schema_name) as NAME from rdb$schemas where coalesce(rdb$system_flag, 0) = 0 order by rdb$schema_name`)) {
+			const name = str(r.NAME)!;
+			if (name !== 'PUBLIC') snapshot.schemas.push(name);
+		}
+	}
 	const tables = new Map<string, FirebirdTableSnapshot>();
 	const relations = await query(
 		`select trim(r.rdb$relation_name) as NAME${s('r')} from rdb$relations r
@@ -145,9 +167,10 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 		        f.rdb$field_type as FIELD_TYPE, f.rdb$field_sub_type as FIELD_SUB_TYPE, f.rdb$field_length as FIELD_LENGTH,
 		        f.rdb$field_precision as FIELD_PRECISION, f.rdb$field_scale as FIELD_SCALE, f.rdb$character_length as CHARLEN,
 		        f.rdb$character_set_id as CHARACTER_SET_ID, f.rdb$null_flag as DOMAIN_NULL_FLAG, f.rdb$default_source as DOMAIN_DEFAULT_SOURCE,
-		        f.rdb$computed_source as COMPUTED_SOURCE${s('rf')}
+		        f.rdb$computed_source as COMPUTED_SOURCE, g.rdb$initial_value as IDENTITY_START, g.rdb$generator_increment as IDENTITY_INCREMENT${s('rf')}
 		 from rdb$relation_fields rf
 		 join rdb$fields f on f.rdb$field_name = rf.rdb$field_source${schemas ? ' and f.rdb$schema_name = rf.rdb$field_source_schema_name' : ''}
+		 left join rdb$generators g on g.rdb$generator_name = rf.rdb$generator_name${schemas ? ' and g.rdb$schema_name = rf.rdb$schema_name' : ''}
 		 where coalesce(rf.rdb$system_flag, 0) = 0
 		 order by rf.rdb$relation_name, rf.rdb$field_position`,
 	);
@@ -155,18 +178,24 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 		const table = tableOf(f);
 		if (!table) continue;
 		const name = str(f.NAME)!;
-		if (f.COMPUTED_SOURCE) {
-			warnings.push(`${tableKey(table)}.${name}: computed columns are not supported yet; left out`);
+		const type = fieldType(f, (id) => charsets.get(id), defaultCharset);
+		const computed = str(f.COMPUTED_SOURCE);
+		if (computed) {
+			table.columns[name] = { name, type, notNull: false, generated: unwrap(computed) };
 			continue;
 		}
 		const identity = num(f.IDENTITY_TYPE);
 		const def = defaultSource(str(f.DEFAULT_SOURCE) ?? str(f.DOMAIN_DEFAULT_SOURCE));
+		const start = num(f.IDENTITY_START);
+		const increment = num(f.IDENTITY_INCREMENT);
 		table.columns[name] = {
 			name,
-			type: fieldType(f, (id) => charsets.get(id), defaultCharset),
+			type,
 			notNull: num(f.NULL_FLAG) === 1 || num(f.DOMAIN_NULL_FLAG) === 1,
 			...(identity === undefined && def !== undefined ? { default: def } : {}),
 			...(identity === 0 ? { identity: 'always' as const } : identity === 1 ? { identity: 'byDefault' as const } : {}),
+			...(identity !== undefined && start !== undefined && start !== 0 && start !== 1 ? { identityStart: start } : {}),
+			...(identity !== undefined && increment !== undefined && increment !== 1 ? { identityIncrement: increment } : {}),
 		};
 	}
 
@@ -247,14 +276,14 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 		const table = tableOf(i);
 		if (!table || constraintIndexes.has(k(i, i.NAME))) continue;
 		const name = str(i.NAME)!;
-		if (i.EXPRESSION_SOURCE) {
-			warnings.push(`${tableKey(table)}: expression index ${name} is not supported yet; left out`);
-			continue;
-		}
 		const where = str(i.CONDITION_SOURCE)?.replace(/^where\s+/i, '');
+		const expression = str(i.EXPRESSION_SOURCE);
+		// Firebird 6 leaves internal RDB$TEMP_DEPEND_* indexes without segments behind
+		if (!expression && !segments.get(k(i, i.NAME))?.length) continue;
 		table.indexes[name] = {
 			name,
-			columns: segments.get(k(i, i.NAME)) ?? [],
+			columns: expression ? [] : (segments.get(k(i, i.NAME)) ?? []),
+			...(expression ? { expression: unwrap(expression) } : {}),
 			unique: num(i.UNIQUE_FLAG) === 1,
 			descending: num(i.INDEX_TYPE) === 1,
 			...(where ? { where } : {}),

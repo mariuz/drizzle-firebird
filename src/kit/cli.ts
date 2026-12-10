@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { relative } from 'node:path';
+import { createInterface } from 'node:readline/promises';
 import { parseArgs } from 'node:util';
 import { loadConfig } from './config.js';
-import { generate, migrate, pull } from './index.js';
+import { check, generate, migrate, pull, push, type FirebirdColumnRename, type FirebirdRenameResolver } from './index.js';
 
 const HELP = `drizzle-firebird: migrations and introspection for drizzle-firebird
 
@@ -12,16 +13,55 @@ Commands:
   generate   write a migration for what changed in the schema since the last one
   pull       write the database's tables as a drizzle-firebird schema module
   migrate    apply the migrations that have not run yet
+  push       change the database to match the schema directly, without migration files
+  check      check the migrations folder, and that the schema has no ungenerated changes
 
 Options:
-  --config <file>   config file (default: drizzle-firebird.config.ts / .js in the current folder)
-  --name <name>     generate: name of the migration (0001_<name>.sql)
-  --custom          generate: an empty migration to write by hand
-  --out <file>      pull: file to write (default: the config's schema file)
+  --config <file>          config file (default: drizzle-firebird.config.ts / .js in the current folder)
+  --name <name>            generate: name of the migration (0001_<name>.sql)
+  --custom                 generate: an empty migration to write by hand
+  --rename <t.old=new>     generate, push: column old of table t was renamed to new (repeatable)
+  --out <file>             pull: file to write (default: the config's schema file)
+  --force                  push: run without asking
   -h, --help
+
+When columns of a table were dropped and others added, generate and push ask
+whether any of them are renames (on a terminal; elsewhere, pass --rename).
 `;
 
 const rel = (path: string) => relative(process.cwd(), path) || path;
+const interactive = process.stdin.isTTY && process.stdout.isTTY;
+
+async function ask(question: string): Promise<string> {
+	const rl = createInterface({ input: process.stdin, output: process.stdout });
+	try {
+		return (await rl.question(question)).trim();
+	} finally {
+		rl.close();
+	}
+}
+
+function parseRename(value: string): FirebirdColumnRename {
+	const m = /^(.+)\.([^.=]+)=(.+)$/.exec(value);
+	if (!m) throw new Error(`--rename ${value}: expected table.old=new (or schema.table.old=new)`);
+	return { table: m[1]!, from: m[2]!, to: m[3]! };
+}
+
+/** Ask, per added column, whether it is one of the dropped ones renamed. */
+const askRenames: FirebirdRenameResolver = async (candidates) => {
+	const renames: FirebirdColumnRename[] = [];
+	for (const { table, removed, added } of candidates) {
+		const left = [...removed];
+		for (const column of added) {
+			if (!left.length) break;
+			const options = left.map((r, i) => `  ${i + 1}) renamed from ${r}`).join('\n');
+			const answer = await ask(`${table}.${column} is new. Is it\n  0) a new column\n${options}\n? [0] `);
+			const pick = Number(answer || 0);
+			if (pick >= 1 && pick <= left.length) renames.push({ table, from: left.splice(pick - 1, 1)[0]!, to: column });
+		}
+	}
+	return renames;
+};
 
 async function main(argv: string[]): Promise<number> {
 	const { values, positionals } = parseArgs({
@@ -32,6 +72,8 @@ async function main(argv: string[]): Promise<number> {
 			name: { type: 'string' },
 			custom: { type: 'boolean' },
 			out: { type: 'string' },
+			rename: { type: 'string', multiple: true },
+			force: { type: 'boolean' },
 			help: { type: 'boolean', short: 'h' },
 		},
 	});
@@ -42,10 +84,11 @@ async function main(argv: string[]): Promise<number> {
 	}
 	const { config, base, file } = await loadConfig(values.config);
 	console.log(`Config: ${rel(file)}`);
+	const renames = { renames: (values.rename ?? []).map(parseRename), resolveRenames: interactive ? askRenames : undefined };
 
 	switch (command) {
 		case 'generate': {
-			const result = await generate(config, { base, name: values.name, custom: values.custom });
+			const result = await generate(config, { base, name: values.name, custom: values.custom, ...renames });
 			for (const w of result.warnings) console.warn(`warning: ${w}`);
 			if (!result.file) console.log('No schema changes, nothing to generate.');
 			else console.log(`Wrote ${rel(result.file)}${result.statements.length ? ` (${result.statements.length} statements)` : ''}`);
@@ -60,6 +103,32 @@ async function main(argv: string[]): Promise<number> {
 		case 'migrate': {
 			const applied = await migrate(config, { base });
 			console.log(applied.length ? `Applied ${applied.join(', ')}` : 'Nothing to apply.');
+			return 0;
+		}
+		case 'push': {
+			const result = await push(config, {
+				base,
+				...renames,
+				confirm: async (statements, warnings) => {
+					console.log(`\n${statements.join('\n\n')}\n`);
+					for (const w of warnings) console.warn(`warning: ${w}`);
+					if (values.force) return true;
+					if (!interactive) throw new Error('push changes the database: run it on a terminal to confirm, or pass --force');
+					return /^y(es)?$/i.test(await ask(`Run these ${statements.length} statements? [y/N] `));
+				},
+			});
+			if (!result.statements.length) console.log('The database matches the schema.');
+			else console.log(result.applied ? `Done: ${result.statements.length} statements.` : 'Nothing was run.');
+			return 0;
+		}
+		case 'check': {
+			const result = await check(config, { base });
+			for (const p of result.problems) console.error(`problem: ${p}`);
+			if (result.pending.length) {
+				console.error(`The schema has changes no migration holds yet (${result.pending.length} statements): run drizzle-firebird generate.`);
+			}
+			if (result.problems.length || result.pending.length) return 1;
+			console.log('Migrations are consistent and up to date with the schema.');
 			return 0;
 		}
 		default:

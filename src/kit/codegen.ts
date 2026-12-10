@@ -162,8 +162,18 @@ export function generateSchemaSource(snapshot: FirebirdSnapshot, options: Firebi
 			for (const i of b.imports) imports.add(i);
 			let call = b.call;
 			if (inlinePk && pk!.columns[0] === column.name) call += '.primaryKey()';
-			if (column.identity === 'byDefault') call += '.generatedByDefaultAsIdentity()';
-			else if (column.identity === 'always') call += '.generatedAlwaysAsIdentity()';
+			const identityOptions = [
+				...(column.identityStart !== undefined ? [`startWith: ${column.identityStart}`] : []),
+				...(column.identityIncrement !== undefined ? [`increment: ${column.identityIncrement}`] : []),
+			];
+			const io = identityOptions.length ? `{ ${identityOptions.join(', ')} }` : '';
+			if (column.generated !== undefined) {
+				usesSql = true;
+				call += `.generatedAlwaysAs(sql\`${tpl(column.generated)}\`)`;
+				return `\t${props.get(column.name)}: ${call},`;
+			}
+			if (column.identity === 'byDefault') call += `.generatedByDefaultAsIdentity(${io})`;
+			else if (column.identity === 'always') call += `.generatedAlwaysAsIdentity(${io})`;
 			else if (column.notNull && !(inlinePk && pk!.columns[0] === column.name)) call += '.notNull()';
 			if (column.default !== undefined && !column.identity) {
 				const d = defaultCall(column, b);
@@ -185,7 +195,11 @@ export function generateSchemaSource(snapshot: FirebirdSnapshot, options: Firebi
 		for (const index of Object.values(table.indexes)) {
 			const fn = index.unique ? 'uniqueIndex' : 'index';
 			imports.add(fn);
-			const columns = index.columns.map((c) => (index.descending ? `${prop(c)}.desc()` : prop(c))).join(', ');
+			if (index.expression !== undefined) usesSql = true;
+			const columns =
+				index.expression !== undefined
+					? `sql\`${tpl(index.expression)}${index.descending ? ' desc' : ''}\``
+					: index.columns.map((c) => (index.descending ? `${prop(c)}.desc()` : prop(c))).join(', ');
 			let call = `${fn}(${str(nameOf(index.name))}).on(${columns})`;
 			if (index.where) {
 				usesSql = true;

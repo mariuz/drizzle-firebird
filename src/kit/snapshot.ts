@@ -20,6 +20,12 @@ export interface FirebirdColumnSnapshot {
 	/** The default's SQL text (`'x'`, `CURRENT_TIMESTAMP`, `1`). */
 	default?: string;
 	identity?: 'always' | 'byDefault';
+	/** Identity START WITH, when not the default. */
+	identityStart?: number;
+	/** Identity INCREMENT BY, when not 1 (Firebird 4+). */
+	identityIncrement?: number;
+	/** Computed column (`GENERATED ALWAYS AS (…)`): the expression, without the outer parentheses. */
+	generated?: string;
 }
 
 export interface FirebirdKeySnapshot {
@@ -41,7 +47,10 @@ export interface FirebirdForeignKeySnapshot {
 
 export interface FirebirdIndexSnapshot {
 	name: string;
+	/** Empty for an expression index. */
 	columns: string[];
+	/** Expression index (`COMPUTED BY (…)`): the expression, without the outer parentheses. */
+	expression?: string;
 	unique: boolean;
 	descending: boolean;
 	/** Partial index condition (Firebird 5+). */
@@ -278,13 +287,22 @@ export function fromSchema(modules: Record<string, unknown> | Array<Record<strin
 					type: canonicalType(column.getSQLType(), `${where}.${name}`),
 					notNull: column.notNull || column.primary,
 				};
-				const identity = (column as unknown as { generatedIdentity?: { type: 'always' | 'byDefault' } }).generatedIdentity;
-				if (identity) col.identity = identity.type;
-				else if (column.default !== undefined) {
+				const identity = (column as unknown as {
+					generatedIdentity?: { type: 'always' | 'byDefault'; sequenceOptions?: { startWith?: number | string; increment?: number | string } };
+				}).generatedIdentity;
+				const generated = (column as unknown as { generated?: { as: unknown } }).generated;
+				if (generated) {
+					const as = typeof generated.as === 'function' ? (generated.as as () => unknown)() : generated.as;
+					col.generated = is(as, SQL) ? render(as) : literal(as);
+					col.notNull = false;
+				} else if (identity) {
+					col.identity = identity.type;
+					const start = Number(identity.sequenceOptions?.startWith ?? 1);
+					const increment = Number(identity.sequenceOptions?.increment ?? 1);
+					if (start !== 0 && start !== 1) col.identityStart = start;
+					if (increment !== 1) col.identityIncrement = increment;
+				} else if (column.default !== undefined) {
 					col.default = is(column.default, SQL) ? render(column.default) : literal(column.mapToDriverValue(column.default));
-				}
-				if ((column as unknown as { generated?: unknown }).generated) {
-					throw new Error(`drizzle-firebird kit: generated column ${where}.${name} is not supported yet`);
 				}
 				table.columns[name] = col;
 				if (column.primary) table.primaryKey = { name: shortName(stored(`${config.name}_pkey`)), columns: [name] };
@@ -318,10 +336,27 @@ export function fromSchema(modules: Record<string, unknown> | Array<Record<strin
 			}
 			for (const index of config.indexes) {
 				const ic = index.config;
-				const columns = ic.columns.map((c) => {
-					if (is(c, SQL)) throw new Error(`drizzle-firebird kit: expression index ${ic.name ?? ''} on ${where} is not supported yet`);
-					return c as IndexedColumn;
-				});
+				const expressions = ic.columns.filter((c) => is(c, SQL)) as SQL[];
+				if (expressions.length) {
+					if (ic.columns.length > 1) {
+						throw new Error(`drizzle-firebird kit: index ${ic.name ?? ''} on ${where}: a Firebird expression index has exactly one expression and no columns`);
+					}
+					if (!ic.name) throw new Error(`drizzle-firebird kit: expression index on ${where} needs a name: index('name').on(sql\`…\`)`);
+					const name = stored(ic.name);
+					// sql`upper(${t.name}) desc`: Firebird puts the direction on the index
+					const text = render(expressions[0]!);
+					const desc = /\s+desc$/i.test(text);
+					table.indexes[name] = {
+						name,
+						columns: [],
+						expression: desc ? text.replace(/\s+desc$/i, '') : text.replace(/\s+asc$/i, ''),
+						unique: ic.unique,
+						descending: desc,
+						...(ic.where ? { where: render(ic.where) } : {}),
+					};
+					continue;
+				}
+				const columns = ic.columns as IndexedColumn[];
 				const orders = new Set(columns.map((c) => c.indexConfig?.order ?? 'asc'));
 				if (orders.size > 1) throw new Error(`drizzle-firebird kit: index ${ic.name ?? ''} on ${where} mixes asc and desc; Firebird indexes have one direction`);
 				const columnNames = columns.map((c) => stored(casing.getColumnCasing(c as unknown as PgColumn)));

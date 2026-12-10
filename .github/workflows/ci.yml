@@ -61,4 +61,31 @@ jobs:
       - run: npm test
         env:
           FIREBIRD_WASM: '1'
+      - name: npm test through drizzle-firebird/wasm (no node-firebird)
+        run: npm test
+        env:
+          FIREBIRD_WASM: browser
       - run: npx tsx examples/wasm.ts
+
+  browser-example:
+    # examples/browser built with Vite and run in headless Chromium: migrate,
+    # add a note through the page, reload, and find it again in IndexedDB.
+    name: Browser example (Chromium)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Install the example
+        working-directory: examples/browser
+        run: npm install --no-audit --no-fund
+      - working-directory: examples/browser
+        run: npx playwright install --with-deps chromium
+      - working-directory: examples/browser
+        run: npx tsc -p . && npm run build
+      - working-directory: examples/browser
+        run: npm test

@@ -20,7 +20,7 @@ import {
 	excluded,
 	type FirebirdDatabaseWithClient,
 } from '../src/index.js';
-import { attachOrCreate, connection } from './setup.js';
+import { attachOrCreate, browser, connection } from './setup.js';
 
 const users = firebirdTable('users', {
 	id: integer('id').primaryKey().generatedByDefaultAsIdentity(),
@@ -382,7 +382,8 @@ describe('data types', () => {
 });
 
 describe('connection pool', () => {
-	it('works with a node-firebird pool', async () => {
+	it('works with a node-firebird pool', async (ctx) => {
+		if (browser) ctx.skip(); // drizzle-firebird/wasm takes one engine, not a pool
 		const pooled = drizzle({ connection, poolSize: 3 });
 		try {
 			await pooled.insert(users).values([{ name: 'p1' }, { name: 'p2' }]);

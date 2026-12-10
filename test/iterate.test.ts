@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import * as Firebird from 'node-firebird';
 import { asc, eq, gt, sql } from 'drizzle-orm';
 import { blob, drizzle, firebirdTable, integer, iterate, varchar, type FirebirdDatabaseWithClient } from '../src/index.js';
-import { attachOrCreate, connection } from './setup.js';
+import { attachOrCreate, browser, connection } from './setup.js';
 
 const authors = firebirdTable('authors', { id: integer('id').primaryKey(), name: varchar('name', { length: 20 }).notNull() });
 const books = firebirdTable('books', {
@@ -83,7 +83,8 @@ describe('iterate()', () => {
 		expect(ids).toEqual([N - 2, N - 1, N]);
 	});
 
-	it('returns pooled connections, also after an early break', async () => {
+	it('returns pooled connections, also after an early break', async (ctx) => {
+		if (browser) ctx.skip(); // drizzle-firebird/wasm takes one engine, not a pool
 		const pooled = drizzle({ connection: { ...connection, database }, poolSize: 2 });
 		try {
 			for (let round = 0; round < 3; round++) {

@@ -97,7 +97,8 @@ describe('Firebird 6 schemas', () => {
 	});
 
 	it('resolves unqualified tables through the search path', async (ctx) => {
-		// node-firebird's wasm backend does not apply the searchPath option yet
+		// node-firebird's wasm backend applies searchPath from hgourvest/node-firebird#469;
+		// drizzle-firebird/wasm has no searchPath option
 		if (major < 6 || wasm) ctx.skip();
 		const scoped = await attachOrCreate({ ...options, searchPath: ['ARCHIVE', 'PUBLIC'] } as Firebird.Options);
 		try {

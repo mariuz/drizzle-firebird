@@ -15,4 +15,7 @@ assert.match(
 	/^merge into "USERS"/,
 );
 assert.strictEqual(typeof require('drizzle-firebird/package.json').version, 'string');
+const wasm = require('drizzle-firebird/wasm');
+assert.strictEqual(typeof wasm.drizzle, 'function');
+assert.strictEqual(typeof wasm.FirebirdWasmClient, 'function');
 console.log('cjs ok');

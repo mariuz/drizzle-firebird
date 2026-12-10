@@ -1,0 +1,22 @@
+{
+  "name": "drizzle-firebird-example-browser",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "copy-engine": "node copy-engine.mjs public",
+    "dev": "npm run copy-engine && vite",
+    "build": "npm run copy-engine && vite build",
+    "preview": "vite preview --port 4175 --strictPort",
+    "test": "node smoke-test.mjs"
+  },
+  "dependencies": {
+    "drizzle-firebird": "file:../..",
+    "drizzle-orm": "^0.45.4",
+    "firebird-wasm": "^0.30.0"
+  },
+  "devDependencies": {
+    "playwright": "^1.58.0",
+    "typescript": "^5.9.0",
+    "vite": "8.3.4"
+  }
+}

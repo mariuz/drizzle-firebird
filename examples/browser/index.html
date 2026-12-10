@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>drizzle-firebird in the browser</title>
+    <style>
+      body { font: 15px/1.5 system-ui, sans-serif; max-width: 36rem; margin: 2rem auto; padding: 0 1rem; }
+      form { display: flex; gap: .5rem; margin: 1rem 0; }
+      input { flex: 1; padding: .4rem; }
+      #status { color: #666; font-size: 13px; }
+    </style>
+  </head>
+  <body>
+    <h1>Notes</h1>
+    <p>Firebird 6 running in this page (firebird-wasm), queried with Drizzle ORM (drizzle-firebird/wasm), stored in IndexedDB.</p>
+    <form id="add">
+      <input id="title" placeholder="New note" required maxlength="200" />
+      <button>Add</button>
+    </form>
+    <ul id="notes"></ul>
+    <p id="status">Starting the engine…</p>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

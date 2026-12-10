@@ -1,4 +1,4 @@
-import * as Firebird from 'node-firebird';
+import type * as Firebird from 'node-firebird';
 import { entityKind } from 'drizzle-orm/entity';
 import { NoopLogger, type Logger } from 'drizzle-orm/logger';
 import { PgPreparedQuery, PgSession, PgTransaction, type PgInsertBuilder, type PgTable } from 'drizzle-orm/pg-core';
@@ -311,12 +311,19 @@ export class FirebirdPreparedQuery<T extends PreparedQueryConfig> extends PgPrep
 	}
 }
 
-const ISOLATION_LEVELS = {
-	'read uncommitted': 'ISOLATION_READ_UNCOMMITTED',
-	'read committed': 'ISOLATION_READ_COMMITTED',
-	'repeatable read': 'ISOLATION_REPEATABLE_READ',
-	serializable: 'ISOLATION_SERIALIZABLE',
-} as const;
+// node-firebird's ISOLATION_* TPBs, inlined so this module needs node-firebird
+// for its types only (the browser entry runs without it).
+const isc_tpb_consistency = 1;
+const isc_tpb_concurrency = 2;
+const isc_tpb_read_committed = 15;
+const isc_tpb_rec_version = 17;
+const isc_tpb_no_rec_version = 18;
+const ISOLATION_LEVELS: Record<NonNullable<PgTransactionConfig['isolationLevel']>, number[]> = {
+	'read uncommitted': [isc_tpb_read_committed, isc_tpb_rec_version],
+	'read committed': [isc_tpb_read_committed, isc_tpb_no_rec_version],
+	'repeatable read': [isc_tpb_concurrency],
+	serializable: [isc_tpb_consistency],
+};
 
 /** Transaction options: drizzle's pg-style config plus node-firebird's own options. */
 export interface FirebirdTransactionConfig extends PgTransactionConfig, Omit<Firebird.TransactionOptions, 'isolation'> {
@@ -369,7 +376,7 @@ export class FirebirdSession<
 		const { isolationLevel, accessMode, deferrable: _deferrable, isolation, ...rest } = config;
 		const options: Firebird.TransactionOptions = { ...rest };
 		if (isolation) options.isolation = isolation;
-		else if (isolationLevel) options.isolation = Firebird[ISOLATION_LEVELS[isolationLevel]];
+		else if (isolationLevel) options.isolation = [...ISOLATION_LEVELS[isolationLevel]] as Firebird.Isolation;
 		if (accessMode) options.readOnly = accessMode === 'read only';
 		return options;
 	}

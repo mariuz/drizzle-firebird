@@ -17,7 +17,7 @@ const [ann] = await db.insert(users).values({ name: 'Ann' }).returning();
 const rows = await db.select().from(users).where(eq(users.id, ann.id)).limit(10);
 ```
 
-> **Status: early (0.x).** The core query builder works and is tested against Firebird 3, 4, 5 and 6 (snapshot), and in-process on [firebird-wasm](#embedded-firebird-in-webassembly-no-server).
+> **Status: early (0.x).** The core query builder works and is tested against Firebird 3, 4, 5 and 6 (snapshot), and in-process on [firebird-wasm](#embedded-firebird-in-webassembly-no-server), in Node and [in the browser](#in-the-browser).
 > drizzle-kit (schema diffing and DDL generation) is not supported yet; SQL migrations run with [`migrate()`](#migrations). See [Limitations](#limitations).
 
 ## Install
@@ -26,7 +26,7 @@ const rows = await db.select().from(users).where(eq(users.id, ann.id)).limit(10)
 npm install drizzle-firebird drizzle-orm node-firebird
 ```
 
-`drizzle-orm` and `node-firebird` (2.23.1 or later) are peer dependencies. The package works with both `import` and `require()`.
+`drizzle-orm` and `node-firebird` (2.23.1 or later) are peer dependencies. The package works with both `import` and `require()`. In the browser you need `firebird-wasm` instead of `node-firebird`: see [In the browser](#in-the-browser).
 
 ## Connecting
 
@@ -75,10 +75,48 @@ const db = drizzle({ connection: { wasm: true, database: './data/app.fdb' } });
 
 Everything else is the same API: queries, relational queries, upserts, batches, transactions and savepoints, `migrate()` and `iterate()`. The test suite runs on it in CI. That makes it a good fit for test suites (an in-memory database per test file, no Docker), CLIs, Electron/desktop apps and local caches. `.fdb` files move between it and a Firebird 6 server. See [examples/wasm.ts](examples/wasm.ts) and node-firebird's [WASM guide](https://github.com/hgourvest/node-firebird/blob/master/docs/WASM.md) for persistence modes (`wasmPersist`) and concurrency (one writer at a time per database, like SQLite).
 
-Differences from a server, all from node-firebird's wasm backend for now:
-- `iterate()` reads the result whole and then yields its rows, because the backend has no cursor streaming.
-- `TIMESTAMP`/`TIME WITH TIME ZONE` values arrive as strings, not `Date`s.
-- The `searchPath` / `defaultSchema` connection options are not applied.
+Differences from a server:
+- `iterate()` reads the result whole and then yields its rows, because the engine has no cursor streaming.
+- firebird-wasm 0.30 has no time zone region data, so the engine treats a region such as `'Europe/Bucharest'` as UTC. Offsets such as `'+02:00'` are exact.
+- node-firebird 2.23 returns `TIMESTAMP`/`TIME WITH TIME ZONE` values as strings, not `Date`s, and ignores the `searchPath` / `defaultSchema` options. Both are fixed in node-firebird's next release ([hgourvest/node-firebird#469](https://github.com/hgourvest/node-firebird/pull/469)).
+
+### In the browser
+
+`drizzle-firebird/wasm` runs drizzle-firebird directly on a firebird-wasm engine, without node-firebird, so the same schema and queries work in a web page or a Worker. It is drizzle's [PGlite](https://orm.drizzle.team/docs/connect-pglite) setup for Firebird:
+
+```sh
+npm install drizzle-firebird drizzle-orm firebird-wasm
+```
+
+```ts
+import { FirebirdBrowser } from 'firebird-wasm/browser';
+import { drizzle, migrate } from 'drizzle-firebird/wasm';
+import * as schema from './schema';
+
+const engine = new FirebirdBrowser('app', {             // stored in IndexedDB as 'app'
+  worker: new Worker(new URL('./engine-worker.js', import.meta.url)),
+  types: { binary: true },                              // required: binary values as bytes
+});
+const db = drizzle(engine, { schema });
+
+// migrations bundled as text, e.g. with Vite
+await migrate(db, {
+  migrations: import.meta.glob('./migrations/*.sql', { query: '?raw', import: 'default', eager: true }),
+});
+
+const notes = await db.query.notes.findMany({ with: { author: true } });
+```
+
+[examples/browser](examples/browser) is a complete Vite app: a notes list stored in IndexedDB, with the engine in a Worker. CI builds it and runs it in headless Chromium. Setting up the engine's Worker and assets is firebird-wasm's part; its [integration guide](https://github.com/mariuz/electric-firebird/blob/main/docs/integration.md) covers bundlers, the threaded build and persistence.
+
+The API is the one from `drizzle-firebird`, with these differences:
+- **`drizzle(engine, config)`** takes a `FirebirdBrowser` (also `memory://` names, and the engine in Node). There are no pools or connection options. `config.lockTimeout` sets how long a writer waits for its turn (below). `db.$client.engine` is the engine.
+- **`migrate(db, { migrations })`** takes the SQL as text: a `{ path: sql }` map (Vite's `import.meta.glob`), sorted by file name, or a list of `{ name, sql }`. It records the same names and SHA-256 hashes in the same table as the folder-based `migrate()`, so a database can move between them.
+- **Writers take turns**, as in SQLite and node-firebird's wasm backend. The engine runs on one thread, so a statement waiting for a row lock would never return. So one read-write transaction (or autocommitted write) runs at a time per engine and the others queue. A writer still waiting after `lockTimeout` (default 10 s) fails with a lock conflict (`code: 'ELOCKED'`). That happens, for example, when you write through `db` instead of `tx` inside a transaction. Reads never wait.
+- **Binary values** (`blob()`, binary `uuid()` keys) are `Uint8Array`s instead of `Buffer`s.
+- `iterate()` reads the whole result first, and time zone regions are read as UTC, as in Node above.
+
+The integration test suite runs through this entry too, in CI (`FIREBIRD_WASM=browser`).
 
 ## Schema
 
@@ -314,6 +352,7 @@ SET TERM ; ^
 - **Transactions:** by default every statement commits on its own, like isql. Firebird can't use a table in the transaction that created it, so a migration that creates a table and then inserts into it needs this. If a statement fails, the migration isn't recorded and the error names the file and statement number; the statements before it stay applied. Pass `transaction: 'migration'` to run each migration in one transaction and roll it back as a whole instead. That works for migrations that don't write to objects they create.
 - **Edited files:** each applied file's SHA-256 is stored. If an applied file changes, `migrate()` throws before running anything.
 - **Options:** `migrationsTable` renames the tracking table. Run one migrator at a time; there is no lock against concurrent runs.
+- **In the browser** there is no folder to read: `migrate()` from `drizzle-firebird/wasm` takes the files' text instead. See [In the browser](#in-the-browser).
 
 ## How it works
 
@@ -330,7 +369,7 @@ Firebird and PostgreSQL share a lot of SQL, so drizzle-firebird reuses drizzle's
 | `insert … on conflict do update / do nothing` | `merge into … using (select cast(? as …) …) as excluded …`, one per row |
 | singleton `RETURNING` (Firebird 3/4) | normalised to the same row list as Firebird 5 |
 
-Binary BLOBs are read into `Buffer`s before the rows are returned.
+Binary BLOBs are read into `Buffer`s before the rows are returned (`Uint8Array`s in the browser).
 
 ## Performance
 
@@ -375,9 +414,11 @@ npm install
 docker compose up -d                 # Firebird 3, 4, 5 and 6 on ports 33053, 33054, 33055, 33056
 FIREBIRD_PORT=33055 npm test         # unit + integration tests
 FIREBIRD_WASM=1 npm test             # the same tests in-process on firebird-wasm, no server
+FIREBIRD_WASM=browser npm test       # …through drizzle-firebird/wasm, without node-firebird
 npm run test:unit                    # SQL generation only, no server needed
 npm run typecheck && npm run build
 FIREBIRD_PORT=33055 npm run bench -- --markdown   # benchmark against plain node-firebird
+npm run build && cd examples/browser && npm install && npm run build && npm test   # the browser example in headless Chromium (npx playwright install chromium first)
 ```
 
 Integration tests create a throw-away database at `/var/lib/firebird/data/drizzle-test-<pid>.fdb` on the server. Override with `FIREBIRD_HOST`, `FIREBIRD_PORT`, `FIREBIRD_DATABASE`, `FIREBIRD_USER`, `FIREBIRD_PASSWORD`.

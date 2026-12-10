@@ -42,7 +42,8 @@
     "test": "vitest run",
     "test:unit": "vitest run test/sql.test.ts",
     "prepublishOnly": "npm run build",
-    "test:package": "node test/package/esm.mjs && node test/package/cjs.cjs && tsc -p test/package/tsconfig.json"
+    "test:package": "node test/package/esm.mjs && node test/package/cjs.cjs && tsc -p test/package/tsconfig.json",
+    "bench": "tsx bench/run.ts"
   },
   "peerDependencies": {
     "drizzle-orm": ">=0.44.0 <1.0.0",

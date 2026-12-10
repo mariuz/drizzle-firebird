@@ -290,6 +290,33 @@ Firebird and PostgreSQL share a lot of SQL, so drizzle-firebird reuses drizzle's
 
 Binary BLOBs are read into `Buffer`s before the rows are returned.
 
+## Performance
+
+What drizzle-firebird adds on top of calling node-firebird directly. Each operation was run 300 times through both, alternating, on the same attachment (`npm run bench`, source in [bench/run.ts](bench/run.ts)):
+
+Firebird 5.0.4, Node 26.0.0, node-firebird 2.22.1, local Docker server under WSL2
+
+| operation | node-firebird | drizzle-firebird | overhead |
+|---|---:|---:|---:|
+| select one row by primary key | 6.06 ms | 6.28 ms | +0.25 ms (+4%) |
+| select 100 rows | 4.27 ms | 4.49 ms | +0.25 ms (+6%) |
+| select 1000 rows | 12.60 ms | 13.60 ms | +0.84 ms (+7%) |
+| join, 100 rows | 4.49 ms | 4.76 ms | +0.31 ms (+7%) |
+| 20 users with their posts¹ | 8.27 ms | 9.02 ms | +0.75 ms (+9%) |
+| insert one row² | 11.00 ms | 11.27 ms | +0.26 ms (+2%) |
+| insert one row, returning² | 12.84 ms | 13.03 ms | +0.27 ms (+2%) |
+| insert 1000 rows, per row³ | 24.7 µs | 32.6 µs | +9.3 µs (+38%) |
+| update one row² | 16.09 ms | 16.29 ms | +0.24 ms (+1%) |
+| transaction: select + update² | 13.89 ms | 13.80 ms | +0.01 ms (0%) |
+
+The overhead column is the median of paired differences (each drizzle run minus the raw run next to it). It is the meaningful part; the absolute times depend on the server and network and vary between runs.
+
+- Queries cost about a quarter of a millisecond more, a few percent of a round trip. Larger results add the cost of mapping rows to objects (about 1 µs per row).
+- `.prepare()` skips building the SQL. Building takes about 30 µs per query, the same as drizzle's PostgreSQL dialect.
+- ¹ `db.query.users.findMany({ limit: 20, with: { posts: true } })` against the same two queries written by hand.
+- ² drizzle returns the affected row count for `insert`/`update`/`delete`. node-firebird fetches it with an extra round trip (`{ withMeta: true }`), and the raw side asks for it too.
+- ³ One `executeBatch` in a transaction on both sides (Firebird 4+). The overhead is building and mapping 1000 rows in JavaScript, about 10 µs per row.
+
 ## Limitations
 
 - **No drizzle-kit.** drizzle-kit has no Firebird dialect, so it can't generate DDL from your schema or diff it. Write the migrations yourself and apply them with [`migrate()`](#migrations).
@@ -307,6 +334,7 @@ docker compose up -d                 # Firebird 3, 4 and 5 on ports 33053, 33054
 FIREBIRD_PORT=33055 npm test         # unit + integration tests
 npm run test:unit                    # SQL generation only, no server needed
 npm run typecheck && npm run build
+FIREBIRD_PORT=33055 npm run bench -- --markdown   # benchmark against plain node-firebird
 ```
 
 Integration tests create a throw-away database at `/var/lib/firebird/data/drizzle-test-<pid>.fdb` on the server. Override with `FIREBIRD_HOST`, `FIREBIRD_PORT`, `FIREBIRD_DATABASE`, `FIREBIRD_USER`, `FIREBIRD_PASSWORD`.

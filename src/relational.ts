@@ -1,4 +1,5 @@
 import { Column } from 'drizzle-orm/column';
+import { bytesToHex, isBytes } from './bytes.js';
 import { entityKind, is } from 'drizzle-orm/entity';
 import { and, eq, gte, inArray, lte, or } from 'drizzle-orm/sql/expressions';
 import { QueryPromise } from 'drizzle-orm/query-promise';
@@ -60,7 +61,7 @@ interface RelationalSchema {
 /** Keys and values are compared as strings when grouping children under parents. */
 function keyOf(values: unknown[]): string {
 	return JSON.stringify(values, (_k, v) =>
-		typeof v === 'bigint' ? `${v}n` : v instanceof Date ? v.getTime() : Buffer.isBuffer(v) ? v.toString('hex') : v,
+		typeof v === 'bigint' ? `${v}n` : v instanceof Date ? v.getTime() : isBytes(v) ? bytesToHex(v) : v,
 	);
 }
 

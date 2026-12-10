@@ -9,3 +9,14 @@ assert.strictEqual(
 	'select "ID", "NAME" from "USERS" where "USERS"."ID" = ?',
 );
 console.log('esm ok');
+
+// drizzle-firebird/wasm on a real engine, without node-firebird
+const wasm = await import('drizzle-firebird/wasm');
+const { FirebirdBrowser } = await import('firebird-wasm');
+const engine = new FirebirdBrowser('memory://package-test', { types: { binary: true } });
+const wdb = wasm.drizzle(engine);
+await wasm.migrate(wdb, { migrations: [{ name: '1_users', sql: 'create table users (id integer primary key, name varchar(20));' }] });
+await wdb.insert(users).values({ id: 1, name: 'ann' });
+assert.deepStrictEqual(await wdb.select().from(users), [{ id: 1, name: 'ann' }]);
+await engine.close();
+console.log('esm wasm ok');

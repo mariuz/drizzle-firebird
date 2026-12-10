@@ -29,3 +29,15 @@ export async function relational(): Promise<number | undefined> {
 	const first = await withSchema.query.orders.findFirst({ with: { t: true } });
 	return first?.t.id;
 }
+
+// drizzle-firebird/wasm: a real FirebirdBrowser is accepted, results are typed.
+import { FirebirdBrowser } from 'firebird-wasm/browser';
+import { drizzle as wasmDrizzle, migrate as wasmMigrate, FirebirdWasmClient, firebirdTable as wasmTable, blob } from 'drizzle-firebird/wasm';
+const files = wasmTable('files', { id: integer('id').primaryKey(), data: blob('data') });
+const browserDb = wasmDrizzle(new FirebirdBrowser('app', { types: { binary: true } }), { schema: { files }, lockTimeout: 1000 });
+export const browserClient: FirebirdWasmClient = browserDb.$client;
+export async function browserRows(): Promise<{ id: number; data: Uint8Array | null }[]> {
+	await wasmMigrate(browserDb, { migrations: { './migrations/0000_init.sql': 'create table files (id integer primary key, data blob);' } });
+	return browserDb.query.files.findMany();
+}
+export const wasmNotAny: [IsAny<typeof browserDb>, IsAny<Awaited<ReturnType<typeof browserRows>>>] = [false, false];

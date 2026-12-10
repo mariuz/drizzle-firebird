@@ -1,13 +1,20 @@
 import * as Firebird from 'node-firebird';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
+import { FirebirdWasmClient } from '../src/wasm-client.js';
 
 /**
- * Run the integration tests in-process on the firebird-wasm engine
- * (node-firebird's `wasm: true`) instead of a server: FIREBIRD_WASM=1.
+ * Run the integration tests in-process on the firebird-wasm engine instead of
+ * a server:
+ * - FIREBIRD_WASM=1: through node-firebird (`wasm: true`);
+ * - FIREBIRD_WASM=browser: through drizzle-firebird/wasm's FirebirdWasmClient
+ *   on a FirebirdBrowser engine, without node-firebird (the browser path).
  */
 export const wasm = !!process.env.FIREBIRD_WASM;
+export const browser = process.env.FIREBIRD_WASM === 'browser';
+/** node-firebird's wasm backend (FIREBIRD_WASM=1), not the browser path. */
+export const nodeWasm = wasm && !browser;
 
 /** Connection used by the integration tests. Override with FIREBIRD_* env variables. */
 export const connection: Firebird.Options = wasm
@@ -25,7 +32,13 @@ export const connection: Firebird.Options = wasm
 		blobAsText: true,
 	};
 
-export function attachOrCreate(options: Firebird.Options = connection): Promise<Firebird.Database> {
+export async function attachOrCreate(options: Firebird.Options = connection): Promise<Firebird.Database> {
+	if (browser) {
+		// one in-memory engine per test database
+		const { FirebirdBrowser } = await import('firebird-wasm');
+		const name = `memory://${basename(options.database!, '.fdb')}`;
+		return new FirebirdWasmClient(new FirebirdBrowser(name, { types: { binary: true } })) as unknown as Firebird.Database;
+	}
 	return new Promise((resolve, reject) =>
 		Firebird.attachOrCreate(options, (err, db) => (err ? reject(err) : resolve(db))),
 	);

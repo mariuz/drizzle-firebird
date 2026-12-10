@@ -1,4 +1,5 @@
 import { customType } from 'drizzle-orm/pg-core';
+import { bytesToHex, hexToBytes, isBytes, latin1ToBytes, valueToBytes } from './bytes.js';
 
 /*
  * Firebird-aware column types.
@@ -146,7 +147,8 @@ export function time(name?: string, config?: { withTimezone?: boolean }) {
 const blobBinary = customType<{ data: Buffer; driverData: Buffer }>({
 	dataType: () => 'blob sub_type binary',
 	toDriver: (value) => value,
-	fromDriver: (value) => (Buffer.isBuffer(value) ? value : Buffer.from(value as any)),
+	// a Buffer under Node; a Uint8Array in the browser (drizzle-firebird/wasm)
+	fromDriver: (value) => valueToBytes(value) as Buffer,
 });
 
 /** BLOB SUB_TYPE BINARY, as a `Buffer`. Use `text()` for BLOB SUB_TYPE TEXT. */
@@ -196,11 +198,11 @@ const UUID_PATTERN = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a
 
 function uuidToBuffer(value: string): Buffer {
 	if (!UUID_PATTERN.test(value)) throw new TypeError(`drizzle-firebird: invalid UUID "${value}"`);
-	return Buffer.from(value.replace(/-/g, ''), 'hex');
+	return hexToBytes(value.replace(/-/g, '')) as Buffer;
 }
 
-function bufferToUuid(value: Buffer | string): string {
-	const hex = (Buffer.isBuffer(value) ? value : Buffer.from(value, 'latin1')).toString('hex');
+function bufferToUuid(value: Buffer | Uint8Array | string): string {
+	const hex = bytesToHex(isBytes(value) ? value : latin1ToBytes(value));
 	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 

@@ -1,15 +1,18 @@
 {
   "name": "drizzle-firebird",
   "version": "0.7.1",
-  "description": "Drizzle ORM driver for Firebird, built on node-firebird",
+  "description": "Drizzle ORM driver for Firebird, built on node-firebird; also runs on firebird-wasm in the browser",
   "keywords": [
+    "browser",
     "drizzle",
     "drizzle-orm",
     "firebird",
+    "firebird-wasm",
     "firebirdsql",
     "node-firebird",
     "orm",
-    "sql"
+    "sql",
+    "wasm"
   ],
   "license": "MIT",
   "type": "module",
@@ -24,6 +27,16 @@
       "require": {
         "types": "./dist/cjs/index.d.ts",
         "default": "./dist/cjs/index.js"
+      }
+    },
+    "./wasm": {
+      "import": {
+        "types": "./dist/wasm.d.ts",
+        "default": "./dist/wasm.js"
+      },
+      "require": {
+        "types": "./dist/cjs/wasm.d.ts",
+        "default": "./dist/cjs/wasm.js"
       }
     },
     "./package.json": "./package.json"
@@ -47,7 +60,16 @@
   },
   "peerDependencies": {
     "drizzle-orm": ">=0.44.0 <1.0.0",
-    "node-firebird": ">=2.23.1"
+    "node-firebird": ">=2.23.1",
+    "firebird-wasm": ">=0.30.0"
+  },
+  "peerDependenciesMeta": {
+    "node-firebird": {
+      "optional": true
+    },
+    "firebird-wasm": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

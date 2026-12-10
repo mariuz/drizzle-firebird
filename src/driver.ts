@@ -3,6 +3,14 @@ import { entityKind } from 'drizzle-orm/entity';
 import { DefaultLogger, type Logger } from 'drizzle-orm/logger';
 import { PgDatabase, type PgInsertBuilder, type PgTable } from 'drizzle-orm/pg-core';
 import { FirebirdInsertBuilder } from './insert.js';
+import { installRelationalQueries } from './relational.js';
+import {
+	createTableRelationsHelpers,
+	extractTablesRelationalConfig,
+	type ExtractTablesWithRelations,
+	type RelationalSchemaConfig,
+	type TablesRelationalConfig,
+} from 'drizzle-orm/relations';
 import type { Casing } from 'drizzle-orm/utils';
 import { FirebirdDialect, type FirebirdIdentifierCase } from './dialect.js';
 import {
@@ -13,42 +21,63 @@ import {
 	type FirebirdTransactionConfig,
 } from './session.js';
 
-export interface FirebirdDrizzleConfig {
+export interface FirebirdDrizzleConfig<TSchema extends Record<string, unknown> = Record<string, never>> {
 	logger?: boolean | Logger;
 	casing?: Casing;
 	/** See {@link FirebirdIdentifierCase}. Default `'upper'`. */
 	identifierCase?: FirebirdIdentifierCase;
+	/** Tables and relations, to enable `db.query.<table>.findMany()` / `findFirst()`. */
+	schema?: TSchema;
 }
 
-export class FirebirdDatabase extends PgDatabase<FirebirdQueryResultHKT> {
+export class FirebirdDatabase<
+	TFullSchema extends Record<string, unknown> = Record<string, never>,
+	TSchema extends TablesRelationalConfig = ExtractTablesWithRelations<TFullSchema>,
+> extends PgDatabase<FirebirdQueryResultHKT, TFullSchema, TSchema> {
 	static override readonly [entityKind]: string = 'FirebirdDatabase';
 
-	/**
-	 * Run `transaction` in a Firebird transaction: committed when it resolves, rolled back when it throws.
-	 * `config` takes drizzle's isolationLevel/accessMode plus node-firebird's TransactionOptions (wait, waitTimeout, …).
-	 */
+	constructor(...args: ConstructorParameters<typeof PgDatabase<FirebirdQueryResultHKT, TFullSchema, TSchema>>) {
+		super(...args);
+		installRelationalQueries(this);
+	}
+
 	override insert<TTable extends PgTable>(table: TTable): PgInsertBuilder<TTable, FirebirdQueryResultHKT> {
 		const self = this as unknown as { session: unknown; dialect: unknown };
 		return new FirebirdInsertBuilder(table, self.session as any, self.dialect as any) as any;
 	}
 
+	/**
+	 * Run `transaction` in a Firebird transaction: committed when it resolves, rolled back when it throws.
+	 * `config` takes drizzle's isolationLevel/accessMode plus node-firebird's TransactionOptions (wait, waitTimeout, …).
+	 */
 	override transaction<T>(
-		transaction: (tx: FirebirdTransaction<Record<string, never>, Record<string, never>>) => Promise<T>,
+		transaction: (tx: FirebirdTransaction<TFullSchema, TSchema>) => Promise<T>,
 		config?: FirebirdTransactionConfig,
 	): Promise<T> {
 		return super.transaction(transaction as (tx: unknown) => Promise<T>, config);
 	}
 }
 
-export type FirebirdDatabaseWithClient<TClient extends FirebirdClient = FirebirdClient> = FirebirdDatabase & {
+export type FirebirdDatabaseWithClient<
+	TClient extends FirebirdClient = FirebirdClient,
+	TSchema extends Record<string, unknown> = Record<string, never>,
+> = FirebirdDatabase<TSchema> & {
 	$client: TClient;
 };
 
-function construct<TClient extends FirebirdClient>(client: TClient, config: FirebirdDrizzleConfig = {}): FirebirdDatabaseWithClient<TClient> {
+function construct<TClient extends FirebirdClient, TSchema extends Record<string, unknown>>(
+	client: TClient,
+	config: FirebirdDrizzleConfig<TSchema> = {},
+): FirebirdDatabaseWithClient<TClient, TSchema> {
 	const dialect = new FirebirdDialect({ casing: config.casing, identifierCase: config.identifierCase });
 	const logger = config.logger === true ? new DefaultLogger() : config.logger === false ? undefined : config.logger;
-	const session = new FirebirdSession(client, dialect, undefined, { logger });
-	const db = new FirebirdDatabase(dialect, session as any, undefined) as FirebirdDatabaseWithClient<TClient>;
+	let schema: RelationalSchemaConfig<TablesRelationalConfig> | undefined;
+	if (config.schema) {
+		const tables = extractTablesRelationalConfig(config.schema, createTableRelationsHelpers);
+		schema = { fullSchema: config.schema, schema: tables.tables, tableNamesMap: tables.tableNamesMap };
+	}
+	const session = new FirebirdSession(client, dialect, schema, { logger });
+	const db = new FirebirdDatabase(dialect, session as any, schema as any) as FirebirdDatabaseWithClient<TClient, TSchema>;
 	db.$client = client;
 	return db;
 }
@@ -66,12 +95,20 @@ function construct<TClient extends FirebirdClient>(client: TClient, config: Fire
  * const db = drizzle('firebird://SYSDBA:masterkey@localhost:3050//var/lib/firebird/data/app.fdb');
  * ```
  */
-export function drizzle<TClient extends FirebirdClient>(client: TClient, config?: FirebirdDrizzleConfig): FirebirdDatabaseWithClient<TClient>;
-export function drizzle<TClient extends FirebirdClient>(config: FirebirdDrizzleConfig & { client: TClient }): FirebirdDatabaseWithClient<TClient>;
-export function drizzle(
-	config: FirebirdDrizzleConfig & { connection: Firebird.Options | string; poolSize?: number },
-): FirebirdDatabaseWithClient<Firebird.ConnectionPool>;
-export function drizzle(connection: string, config?: FirebirdDrizzleConfig & { poolSize?: number }): FirebirdDatabaseWithClient<Firebird.ConnectionPool>;
+export function drizzle<TClient extends FirebirdClient, TSchema extends Record<string, unknown> = Record<string, never>>(
+	client: TClient,
+	config?: FirebirdDrizzleConfig<TSchema>,
+): FirebirdDatabaseWithClient<TClient, TSchema>;
+export function drizzle<TClient extends FirebirdClient, TSchema extends Record<string, unknown> = Record<string, never>>(
+	config: FirebirdDrizzleConfig<TSchema> & { client: TClient },
+): FirebirdDatabaseWithClient<TClient, TSchema>;
+export function drizzle<TSchema extends Record<string, unknown> = Record<string, never>>(
+	config: FirebirdDrizzleConfig<TSchema> & { connection: Firebird.Options | string; poolSize?: number },
+): FirebirdDatabaseWithClient<Firebird.ConnectionPool, TSchema>;
+export function drizzle<TSchema extends Record<string, unknown> = Record<string, never>>(
+	connection: string,
+	config?: FirebirdDrizzleConfig<TSchema> & { poolSize?: number },
+): FirebirdDatabaseWithClient<Firebird.ConnectionPool, TSchema>;
 export function drizzle(...params: any[]): FirebirdDatabaseWithClient<any> {
 	const [first, second] = params;
 	if (isClient(first)) return construct(first, second);

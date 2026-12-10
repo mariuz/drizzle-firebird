@@ -18,7 +18,7 @@ const rows = await db.select().from(users).where(eq(users.id, ann.id)).limit(10)
 ```
 
 > **Status: early (0.x).** The core query builder works and is tested against Firebird 3, 4 and 5.
-> drizzle-kit (schema diffing and DDL generation) and relational queries (`db.query.*`) are not supported yet; SQL migrations run with [`migrate()`](#migrations). See [Limitations](#limitations).
+> drizzle-kit (schema diffing and DDL generation) is not supported yet; SQL migrations run with [`migrate()`](#migrations). See [Limitations](#limitations).
 
 ## Install
 
@@ -168,6 +168,47 @@ await db.insert(users).values(rows).onConflictDoNothing();   // skip rows whose 
 - Each source value is cast to its column type (`cast(? as varchar(50))`); give `varchar` and `numeric` columns a length/precision so the cast matches the table.
 - `returning()` returns the rows that were inserted or updated; rows skipped by `onConflictDoNothing` or `setWhere` are left out.
 
+### Relational queries
+
+Pass your tables and `relations()` as `schema` to use drizzle's relational query API:
+
+```ts
+import { relations } from 'drizzle-orm';
+import * as schema from './schema';   // users, posts, usersRelations, postsRelations, …
+
+const db = drizzle(attachment, { schema });
+
+const authors = await db.query.users.findMany({
+  columns: { id: true, name: true },
+  where: (u, { gt }) => gt(u.id, 10),
+  orderBy: (u, { asc }) => asc(u.name),
+  limit: 20,
+  with: {
+    profile: true,
+    posts: {
+      orderBy: (p, { desc }) => desc(p.createdAt),
+      limit: 3,                                  // the 3 latest posts of each user
+      with: { comments: { columns: { body: true } } },
+    },
+  },
+});
+
+const post = await db.query.posts.findFirst({ where: (p, { eq }) => eq(p.id, 1), with: { author: true } });
+```
+
+Results and their TypeScript types are the same as drizzle's PostgreSQL drivers. `findMany`/`findFirst` support `columns`, `with` (nested), `where`, `orderBy`, `limit`, `offset` and `extras`, for `one` and `many` relations, self-references and composite keys. They work in transactions (`tx.query…`) and with `.prepare()`.
+
+How it runs differs from PostgreSQL. drizzle builds one statement with JSON functions and `LATERAL` joins, which Firebird lacks; drizzle-firebird runs **one query per relation level** instead and stitches the rows together:
+
+```sql
+select … from "USERS" where … order by … fetch next ? rows only
+select … from "PROFILES" where "USER_ID" in (?, ?, …)
+select … from (select …, row_number() over (partition by "AUTHOR_ID" order by "CREATED_AT" desc) …) where … <= 3
+select … from "COMMENTS" where "POST_ID" in (?, ?, …)
+```
+
+The query above runs 4 queries however many users it returns, never one per row. Key lists are sent in chunks of 500, and per-relation `limit`/`offset` use `ROW_NUMBER()` (Firebird 3+). The queries are not one snapshot: outside a transaction each level sees the data committed when it runs. Use `db.transaction(..., { isolationLevel: 'repeatable read' })` if the levels must be consistent with each other. `toSQL()` shows only the root query.
+
 ### Streaming large results
 
 `iterate()` reads a select row by row instead of loading the whole result into memory:
@@ -252,7 +293,6 @@ Binary BLOBs are read into `Buffer`s before the rows are returned.
 ## Limitations
 
 - **No drizzle-kit.** drizzle-kit has no Firebird dialect, so it can't generate DDL from your schema or diff it. Write the migrations yourself and apply them with [`migrate()`](#migrations).
-- **No relational queries** (`db.query.users.findMany({ with: … })`): they rely on PostgreSQL JSON functions and `LATERAL`.
 - Not supported by Firebird, and rejected with a clear error: upserts on `insert … select`, `UPDATE … FROM`, `INTERSECT`/`EXCEPT`, `DISTINCT ON`, `FOR SHARE`, `WITH … INSERT`. NOWAIT is a transaction option (`{ wait: false }`).
 - `RETURNING` on an `UPDATE`/`DELETE` that touches more than one row needs Firebird 5. (Multi-row *inserts* with `returning()` work on every version, since each row is its own statement.)
 - Untyped parameters in a select list (`select ? from …`) fail with "Data type unknown"; wrap them in `cast(… as …)`.

@@ -3,6 +3,7 @@ import { entityKind } from 'drizzle-orm/entity';
 import { NoopLogger, type Logger } from 'drizzle-orm/logger';
 import { PgPreparedQuery, PgSession, PgTransaction, type PgInsertBuilder, type PgTable } from 'drizzle-orm/pg-core';
 import { FirebirdInsertBuilder } from './insert.js';
+import { installRelationalQueries } from './relational.js';
 import type {
 	PgQueryResultHKT,
 	PgTransactionConfig,
@@ -410,6 +411,11 @@ export class FirebirdTransaction<
 	TSchema extends TablesRelationalConfig,
 > extends PgTransaction<FirebirdQueryResultHKT, TFullSchema, TSchema> {
 	static override readonly [entityKind]: string = 'FirebirdTransaction';
+
+	constructor(...args: ConstructorParameters<typeof PgTransaction<FirebirdQueryResultHKT, TFullSchema, TSchema>>) {
+		super(...args);
+		installRelationalQueries(this);
+	}
 
 	override insert<TTable extends PgTable>(table: TTable): PgInsertBuilder<TTable, FirebirdQueryResultHKT> {
 		const self = this as unknown as { session: unknown; dialect: unknown };

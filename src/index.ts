@@ -44,3 +44,4 @@ export { migrate, readMigrations } from './migrator.js';
 export type { FirebirdMigration, FirebirdMigrationConfig } from './migrator.js';
 export { splitStatements } from './sql-splitter.js';
 export { iterate } from './iterate.js';
+export { FirebirdRelationalQuery, FirebirdRelationalQueryBuilder } from './relational.js';

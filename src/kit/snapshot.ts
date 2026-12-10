@@ -1,0 +1,347 @@
+import { is } from 'drizzle-orm/entity';
+import { getTableConfig, PgColumn, PgSchema, PgTable, type IndexedColumn } from 'drizzle-orm/pg-core';
+import { SQL } from 'drizzle-orm/sql';
+import { FirebirdDialect, type FirebirdIdentifierCase } from '../dialect.js';
+import type { Casing } from 'drizzle-orm/utils';
+
+/*
+ * A snapshot is the database structure drizzle-firebird manages, in
+ * Firebird's own terms: names as stored in the system tables, types in their
+ * canonical spelling, defaults and checks as the SQL text Firebird keeps. The
+ * schema side (fromSchema) and the database side (introspect) both produce
+ * one, so `generate` diffs two snapshots and `pull` round-trips.
+ */
+
+export interface FirebirdColumnSnapshot {
+	name: string;
+	/** Canonical Firebird type: `INTEGER`, `VARCHAR(50)`, `BLOB SUB_TYPE TEXT`, … */
+	type: string;
+	notNull: boolean;
+	/** The default's SQL text (`'x'`, `CURRENT_TIMESTAMP`, `1`). */
+	default?: string;
+	identity?: 'always' | 'byDefault';
+}
+
+export interface FirebirdKeySnapshot {
+	name: string;
+	columns: string[];
+}
+
+export type FirebirdReferentialAction = 'no action' | 'cascade' | 'set null' | 'set default';
+
+export interface FirebirdForeignKeySnapshot {
+	name: string;
+	columns: string[];
+	tableTo: string;
+	schemaTo?: string;
+	columnsTo: string[];
+	onDelete: FirebirdReferentialAction;
+	onUpdate: FirebirdReferentialAction;
+}
+
+export interface FirebirdIndexSnapshot {
+	name: string;
+	columns: string[];
+	unique: boolean;
+	descending: boolean;
+	/** Partial index condition (Firebird 5+). */
+	where?: string;
+}
+
+export interface FirebirdCheckSnapshot {
+	name: string;
+	/** The condition, without `CHECK ( )`. */
+	value: string;
+}
+
+export interface FirebirdTableSnapshot {
+	name: string;
+	/** Firebird 6 schema; absent for PUBLIC / no schemas. */
+	schema?: string;
+	columns: Record<string, FirebirdColumnSnapshot>;
+	primaryKey?: FirebirdKeySnapshot;
+	uniques: Record<string, FirebirdKeySnapshot>;
+	foreignKeys: Record<string, FirebirdForeignKeySnapshot>;
+	indexes: Record<string, FirebirdIndexSnapshot>;
+	checks: Record<string, FirebirdCheckSnapshot>;
+}
+
+export interface FirebirdSnapshot {
+	version: '1';
+	dialect: 'firebird';
+	id: string;
+	prevId: string;
+	/** Firebird 6 schemas created by migrations (not PUBLIC). */
+	schemas: string[];
+	tables: Record<string, FirebirdTableSnapshot>;
+}
+
+export const EMPTY_SNAPSHOT_ID = '00000000-0000-0000-0000-000000000000';
+
+export function emptySnapshot(): FirebirdSnapshot {
+	return { version: '1', dialect: 'firebird', id: EMPTY_SNAPSHOT_ID, prevId: '', schemas: [], tables: {} };
+}
+
+export function tableKey(table: { name: string; schema?: string }): string {
+	return table.schema ? `${table.schema}.${table.name}` : table.name;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Names                                                              */
+/* ------------------------------------------------------------------ */
+
+/** Firebird 3 allows 31 characters in a name: longer generated names get a hash suffix. */
+const MAX_NAME = 31;
+
+function fnv1a(text: string): string {
+	let hash = 0x811c9dc5;
+	for (let i = 0; i < text.length; i++) {
+		hash ^= text.charCodeAt(i);
+		hash = Math.imul(hash, 0x01000193) >>> 0;
+	}
+	return hash.toString(16).padStart(8, '0');
+}
+
+/** A constraint or index name that fits Firebird 3 (31 characters), stable for the same input. */
+export function shortName(name: string): string {
+	return name.length <= MAX_NAME ? name : `${name.slice(0, MAX_NAME - 9)}_${fnv1a(name)}`;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Types                                                              */
+/* ------------------------------------------------------------------ */
+
+const PG_ONLY = /^(serial|bigserial|smallserial|uuid|inet|cidr|macaddr8?|interval|point|line|geometry|vector|halfvec|sparsevec|bit|tsvector)\b|\[\]$/;
+
+/** A drizzle column's SQL type in Firebird's canonical spelling. */
+export function canonicalType(sqlType: string, column?: string): string {
+	const t = sqlType.trim().toLowerCase().replace(/\s+/g, ' ').replace(/\s*\(\s*/g, '(').replace(/\s*,\s*/g, ', ').replace(/\s*\)/g, ')');
+	const where = column ? ` (column "${column}")` : '';
+	if (PG_ONLY.test(t)) {
+		throw new Error(`drizzle-firebird kit: "${sqlType}"${where} is a PostgreSQL type with no Firebird equivalent; use a drizzle-firebird column type`);
+	}
+	switch (t) {
+		case 'integer':
+		case 'int':
+		case 'int4':
+			return 'INTEGER';
+		case 'smallint':
+		case 'int2':
+			return 'SMALLINT';
+		case 'bigint':
+		case 'int8':
+			return 'BIGINT';
+		case 'int128':
+			return 'INT128';
+		case 'boolean':
+			return 'BOOLEAN';
+		case 'real':
+		case 'float':
+		case 'float4':
+			return 'FLOAT';
+		case 'double precision':
+		case 'float8':
+			return 'DOUBLE PRECISION';
+		case 'text':
+		case 'json':
+		case 'jsonb':
+		case 'blob sub_type text':
+		case 'blob sub_type 1':
+			return 'BLOB SUB_TYPE TEXT';
+		case 'blob':
+		case 'blob sub_type binary':
+		case 'blob sub_type 0':
+			return 'BLOB SUB_TYPE BINARY';
+		case 'date':
+			return 'DATE';
+		case 'time':
+		case 'time without time zone':
+			return 'TIME';
+		case 'time with time zone':
+			return 'TIME WITH TIME ZONE';
+		case 'timestamp':
+		case 'timestamp without time zone':
+			return 'TIMESTAMP';
+		case 'timestamp with time zone':
+			return 'TIMESTAMP WITH TIME ZONE';
+		case 'decfloat':
+		case 'decfloat(34)':
+			return 'DECFLOAT(34)';
+		case 'decfloat(16)':
+			return 'DECFLOAT(16)';
+		case 'numeric':
+			return 'NUMERIC(18, 0)';
+		case 'decimal':
+			return 'DECIMAL(18, 0)';
+		case 'char':
+		case 'character':
+			return 'CHAR(1)';
+		case 'varchar':
+		case 'character varying':
+			throw new Error(`drizzle-firebird kit: varchar${where} needs a length on Firebird: varchar(name, { length: n })`);
+	}
+	let m = /^(numeric|decimal)\((\d+)(?:, (\d+))?\)$/.exec(t);
+	if (m) return `${m[1]!.toUpperCase()}(${m[2]}, ${m[3] ?? 0})`;
+	m = /^(char|character|varchar|character varying)\((\d+)\)(?: character set (\w+))?$/.exec(t);
+	if (m) {
+		const base = m[1]!.startsWith('char') && !m[1]!.includes('varying') ? 'CHAR' : 'VARCHAR';
+		return `${base}(${m[2]})${m[3] ? ` CHARACTER SET ${m[3].toUpperCase()}` : ''}`;
+	}
+	return sqlType.trim().replace(/\s+/g, ' ').toUpperCase();
+}
+
+/* ------------------------------------------------------------------ */
+/*  Values                                                             */
+/* ------------------------------------------------------------------ */
+
+function pad(n: number, width = 2): string {
+	return String(n).padStart(width, '0');
+}
+
+/** A JS default value as a Firebird literal. */
+export function literal(value: unknown): string {
+	if (value === null || value === undefined) return 'NULL';
+	if (typeof value === 'boolean') return value ? 'TRUE' : 'FALSE';
+	if (typeof value === 'number' || typeof value === 'bigint') return String(value);
+	if (value instanceof Date) {
+		const d = value;
+		return `'${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}'`;
+	}
+	if (value instanceof Uint8Array) return `x'${Array.from(value, (b) => b.toString(16).padStart(2, '0')).join('')}'`;
+	const text = typeof value === 'string' ? value : JSON.stringify(value);
+	return `'${text.replace(/'/g, "''")}'`;
+}
+
+/* ------------------------------------------------------------------ */
+/*  From a drizzle schema                                              */
+/* ------------------------------------------------------------------ */
+
+export interface FirebirdSchemaOptions {
+	/** As in drizzle(): `'upper'` (default) or `'preserve'`. */
+	identifierCase?: FirebirdIdentifierCase;
+	/** As in drizzle(): `'snake_case'` / `'camelCase'` column keys. */
+	casing?: Casing;
+}
+
+const ACTIONS: Record<string, FirebirdReferentialAction> = {
+	cascade: 'cascade',
+	'set null': 'set null',
+	'set default': 'set default',
+	restrict: 'no action',
+	'no action': 'no action',
+};
+
+/**
+ * The snapshot of the tables (and Firebird 6 schemas) exported by schema
+ * modules, as `drizzle(…, { identifierCase, casing })` would name them.
+ */
+export function fromSchema(modules: Record<string, unknown> | Array<Record<string, unknown>>, options: FirebirdSchemaOptions = {}): FirebirdSnapshot {
+	const dialect = new FirebirdDialect({ identifierCase: options.identifierCase, casing: options.casing });
+	const casing = (dialect as unknown as { casing: { getColumnCasing(column: PgColumn): string } }).casing;
+	/** The name as Firebird stores it (what the dialect's quoting yields). */
+	const stored = (name: string) => dialect.escapeName(name).slice(1, -1).replace(/""/g, '"');
+	const render = (value: SQL) => {
+		const copy = new SQL(value.queryChunks).inlineParams();
+		return dialect.sqlToQuery(copy, 'indexes').sql;
+	};
+	/** An explicit name as stored; a name drizzle derived, shortened to fit Firebird 3. */
+	const named = (explicit: string | undefined, derived: string) => (explicit ? stored(explicit) : shortName(stored(derived)));
+	const storedSchema = (schema: string | undefined) => {
+		const s = schema === undefined ? undefined : stored(schema);
+		return s === 'PUBLIC' ? undefined : s;
+	};
+
+	const snapshot = emptySnapshot();
+	const seen = new Set<unknown>();
+	for (const mod of Array.isArray(modules) ? modules : [modules]) {
+		for (const value of Object.values(mod)) {
+			if (seen.has(value)) continue;
+			seen.add(value);
+			if (is(value, PgSchema)) {
+				const name = storedSchema(value.schemaName);
+				if (name && !snapshot.schemas.includes(name)) snapshot.schemas.push(name);
+				continue;
+			}
+			if (!is(value, PgTable)) continue;
+			const config = getTableConfig(value);
+			const tableName = stored(config.name);
+			const schema = storedSchema(config.schema);
+			if (schema && !snapshot.schemas.includes(schema)) snapshot.schemas.push(schema);
+			const table: FirebirdTableSnapshot = { name: tableName, schema, columns: {}, uniques: {}, foreignKeys: {}, indexes: {}, checks: {} };
+			const where = `${schema ? `${schema}.` : ''}${tableName}`;
+			const colName = (column: PgColumn) => stored(casing.getColumnCasing(column));
+
+			for (const column of config.columns) {
+				const name = colName(column);
+				const col: FirebirdColumnSnapshot = {
+					name,
+					type: canonicalType(column.getSQLType(), `${where}.${name}`),
+					notNull: column.notNull || column.primary,
+				};
+				const identity = (column as unknown as { generatedIdentity?: { type: 'always' | 'byDefault' } }).generatedIdentity;
+				if (identity) col.identity = identity.type;
+				else if (column.default !== undefined) {
+					col.default = is(column.default, SQL) ? render(column.default) : literal(column.mapToDriverValue(column.default));
+				}
+				if ((column as unknown as { generated?: unknown }).generated) {
+					throw new Error(`drizzle-firebird kit: generated column ${where}.${name} is not supported yet`);
+				}
+				table.columns[name] = col;
+				if (column.primary) table.primaryKey = { name: shortName(stored(`${config.name}_pkey`)), columns: [name] };
+				if (column.isUnique) {
+					const derived = `${config.name}_${column.name}_unique`;
+					const uname = named(column.uniqueName === derived ? undefined : column.uniqueName, derived);
+					table.uniques[uname] = { name: uname, columns: [name] };
+				}
+			}
+			for (const pk of config.primaryKeys) {
+				table.primaryKey = { name: named(pk.name, pk.getName()), columns: pk.columns.map(colName) };
+			}
+			for (const unique of config.uniqueConstraints) {
+				const derived = `${config.name}_${unique.columns.map((c) => c.name).join('_')}_unique`;
+				const name = named(unique.getName() === derived ? undefined : unique.getName(), derived);
+				table.uniques[name] = { name, columns: unique.columns.map(colName) };
+			}
+			for (const fk of config.foreignKeys) {
+				const ref = fk.reference();
+				const target = getTableConfig(ref.foreignTable);
+				const name = named(ref.name, fk.getName());
+				table.foreignKeys[name] = {
+					name,
+					columns: ref.columns.map(colName),
+					tableTo: stored(target.name),
+					...(storedSchema(target.schema) ? { schemaTo: storedSchema(target.schema) } : {}),
+					columnsTo: ref.foreignColumns.map(colName),
+					onDelete: ACTIONS[fk.onDelete ?? 'no action'] ?? 'no action',
+					onUpdate: ACTIONS[fk.onUpdate ?? 'no action'] ?? 'no action',
+				};
+			}
+			for (const index of config.indexes) {
+				const ic = index.config;
+				const columns = ic.columns.map((c) => {
+					if (is(c, SQL)) throw new Error(`drizzle-firebird kit: expression index ${ic.name ?? ''} on ${where} is not supported yet`);
+					return c as IndexedColumn;
+				});
+				const orders = new Set(columns.map((c) => c.indexConfig?.order ?? 'asc'));
+				if (orders.size > 1) throw new Error(`drizzle-firebird kit: index ${ic.name ?? ''} on ${where} mixes asc and desc; Firebird indexes have one direction`);
+				const columnNames = columns.map((c) => stored(casing.getColumnCasing(c as unknown as PgColumn)));
+				const name = named(ic.name, `${config.name}_${columnNames.join('_').toLowerCase()}_index`);
+				table.indexes[name] = {
+					name,
+					columns: columnNames,
+					unique: ic.unique,
+					descending: orders.has('desc'),
+					...(ic.where ? { where: render(ic.where) } : {}),
+				};
+			}
+			for (const check of config.checks) {
+				const name = stored(check.name);
+				table.checks[name] = { name, value: render(check.value) };
+			}
+			const key = tableKey(table);
+			if (snapshot.tables[key]) throw new Error(`drizzle-firebird kit: table ${key} is defined twice`);
+			snapshot.tables[key] = table;
+		}
+	}
+	return snapshot;
+}

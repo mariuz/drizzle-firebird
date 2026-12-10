@@ -20,3 +20,9 @@ await wdb.insert(users).values({ id: 1, name: 'ann' });
 assert.deepStrictEqual(await wdb.select().from(users), [{ id: 1, name: 'ann' }]);
 await engine.close();
 console.log('esm wasm ok');
+
+// drizzle-firebird/kit: schema → DDL
+const kit = await import('drizzle-firebird/kit');
+const { statements } = kit.diffSnapshots(kit.emptySnapshot(), kit.fromSchema({ users }));
+assert.match(statements[0], /^CREATE TABLE "USERS" \(\n\t"ID" INTEGER NOT NULL,/);
+console.log('esm kit ok');

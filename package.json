@@ -5,10 +5,12 @@
   "keywords": [
     "browser",
     "drizzle",
+    "drizzle-kit",
     "drizzle-orm",
     "firebird",
     "firebird-wasm",
     "firebirdsql",
+    "migrations",
     "node-firebird",
     "orm",
     "sql",
@@ -18,6 +20,9 @@
   "type": "module",
   "main": "./dist/cjs/index.js",
   "types": "./dist/index.d.ts",
+  "bin": {
+    "drizzle-firebird": "./dist/kit/cli.js"
+  },
   "exports": {
     ".": {
       "import": {
@@ -38,6 +43,10 @@
         "types": "./dist/cjs/wasm.d.ts",
         "default": "./dist/cjs/wasm.js"
       }
+    },
+    "./kit": {
+      "types": "./dist/kit/index.d.ts",
+      "import": "./dist/kit/index.js"
     },
     "./package.json": "./package.json"
   },
@@ -61,13 +70,17 @@
   "peerDependencies": {
     "drizzle-orm": ">=0.44.0 <1.0.0",
     "firebird-wasm": ">=0.30.0",
-    "node-firebird": ">=2.24.0"
+    "node-firebird": ">=2.24.0",
+    "esbuild": ">=0.18.0"
   },
   "peerDependenciesMeta": {
     "node-firebird": {
       "optional": true
     },
     "firebird-wasm": {
+      "optional": true
+    },
+    "esbuild": {
       "optional": true
     }
   },

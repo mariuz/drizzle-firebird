@@ -1,0 +1,245 @@
+import type { FirebirdIdentifierCase } from '../dialect.js';
+import {
+	shortName,
+	tableKey,
+	type FirebirdColumnSnapshot,
+	type FirebirdSnapshot,
+	type FirebirdTableSnapshot,
+} from './snapshot.js';
+
+/*
+ * A drizzle-firebird schema module (TypeScript) for a snapshot, as `pull`
+ * writes it. Reading the module back with fromSchema() gives the same
+ * snapshot, so a `generate` right after a `pull` has nothing to do.
+ */
+
+export interface FirebirdCodegenOptions {
+	/** As in drizzle(). With `'upper'` (default), upper-case names are written in lower case. */
+	identifierCase?: FirebirdIdentifierCase;
+}
+
+const SIMPLE_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_$]*$/;
+const RESERVED = new Set(
+	('break case catch class const continue debugger default delete do else enum export extends false finally for function if import in ' +
+		'instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface ' +
+		'package private protected public await sql').split(' '),
+);
+
+const str = (s: string) => `'${s.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+const tpl = (s: string) => s.replace(/\\/g, '\\\\').replace(/`/g, '\\`').replace(/\$\{/g, '\\${');
+
+function camel(name: string): string {
+	const parts = name.split(/[^A-Za-z0-9]+/).filter(Boolean);
+	let id = parts.map((p, i) => (i === 0 ? p.toLowerCase() : p[0]!.toUpperCase() + p.slice(1).toLowerCase())).join('') || 'x';
+	if (/^\d/.test(id)) id = `_${id}`;
+	return RESERVED.has(id) ? `${id}_` : id;
+}
+
+function unique(base: string, taken: Set<string>): string {
+	let name = base;
+	for (let i = 2; taken.has(name); i++) name = `${base}${i}`;
+	taken.add(name);
+	return name;
+}
+
+interface Builder {
+	/** The call, e.g. `varchar('name', { length: 50 })`. */
+	call: string;
+	imports: string[];
+	/** What `.default()` takes for a literal of this column, if anything. */
+	literal?: 'string' | 'number' | 'boolean';
+}
+
+function builder(column: FirebirdColumnSnapshot, name: string): Builder {
+	const n = str(name);
+	const t = column.type;
+	const simple = (fn: string, literal?: Builder['literal'], options = ''): Builder => ({
+		call: `${fn}(${n}${options})`,
+		imports: [fn],
+		literal,
+	});
+	let m: RegExpExecArray | null;
+	switch (t) {
+		case 'INTEGER':
+			return simple('integer', 'number');
+		case 'SMALLINT':
+			return simple('smallint', 'number');
+		case 'BIGINT':
+			return simple('bigint', 'number', ", { mode: 'number' }");
+		case 'INT128':
+			return simple('int128');
+		case 'BOOLEAN':
+			return simple('boolean', 'boolean');
+		case 'FLOAT':
+			return simple('real', 'number');
+		case 'DOUBLE PRECISION':
+			return simple('doublePrecision', 'number');
+		case 'DATE':
+			return simple('date');
+		case 'TIME':
+			return simple('time');
+		case 'TIME WITH TIME ZONE':
+			return simple('time', undefined, ', { withTimezone: true }');
+		case 'TIMESTAMP':
+			return simple('timestamp');
+		case 'TIMESTAMP WITH TIME ZONE':
+			return simple('timestamp', undefined, ', { withTimezone: true }');
+		case 'DECFLOAT(34)':
+			return simple('decfloat', 'string');
+		case 'DECFLOAT(16)':
+			return simple('decfloat', 'string', ', { precision: 16 }');
+		case 'BLOB SUB_TYPE TEXT':
+			return simple('text', 'string');
+		case 'BLOB SUB_TYPE BINARY':
+			return simple('blob');
+		case 'CHAR(16) CHARACTER SET OCTETS':
+			return simple('uuid');
+	}
+	if ((m = /^NUMERIC\((\d+), (\d+)\)$/.exec(t))) return simple('numeric', 'string', `, { precision: ${m[1]}, scale: ${m[2]} }`);
+	if ((m = /^(CHAR|VARCHAR)\((\d+)\)$/.exec(t))) return simple(m[1] === 'CHAR' ? 'char' : 'varchar', 'string', `, { length: ${m[2]} }`);
+	// anything else keeps its exact type
+	return { call: `firebirdType(${str(t)})(${n})`, imports: ['customType'] };
+}
+
+function defaultCall(column: FirebirdColumnSnapshot, b: Builder): { call: string; sql: boolean } {
+	const d = column.default!;
+	const quoted = /^'((?:[^']|'')*)'$/s.exec(d);
+	if (quoted && b.literal === 'string') return { call: `.default(${str(quoted[1]!.replace(/''/g, "'"))})`, sql: false };
+	if (b.literal === 'number' && /^-?\d+(\.\d+)?$/.test(d) && String(Number(d)) === d) return { call: `.default(${d})`, sql: false };
+	if (b.literal === 'boolean' && (d === 'TRUE' || d === 'FALSE')) return { call: `.default(${d.toLowerCase()})`, sql: false };
+	return { call: `.default(sql\`${tpl(d)}\`)`, sql: true };
+}
+
+export interface FirebirdCodegen {
+	source: string;
+	warnings: string[];
+}
+
+export function generateSchemaSource(snapshot: FirebirdSnapshot, options: FirebirdCodegenOptions = {}): FirebirdCodegen {
+	const upper = (options.identifierCase ?? 'upper') === 'upper';
+	const warnings: string[] = [];
+	const unreachable = new Set<string>();
+	/** The name to write so the dialect's quoting gives back the stored one. */
+	const nameOf = (stored: string) => {
+		if (!upper) return stored;
+		if (/^[A-Z_][A-Z0-9_$]*$/.test(stored)) return stored.toLowerCase();
+		if (SIMPLE_IDENTIFIER.test(stored)) unreachable.add(stored); // would be folded to upper case
+		return stored;
+	};
+
+	const imports = new Set<string>();
+	let usesSql = false;
+	const vars = new Set<string>();
+	const tableVars = new Map<string, string>();
+	const schemaVars = new Map<string, string>();
+	const columnProps = new Map<string, Map<string, string>>();
+
+	const tables = Object.values(snapshot.tables);
+	for (const schema of snapshot.schemas) schemaVars.set(schema, unique(camel(`${schema}_schema`), vars));
+	for (const table of tables) {
+		tableVars.set(tableKey(table), unique(camel(table.name), vars));
+		const props = new Map<string, string>();
+		const taken = new Set<string>();
+		for (const column of Object.keys(table.columns)) props.set(column, unique(camel(column), taken));
+		columnProps.set(tableKey(table), props);
+	}
+
+	const blocks: string[] = [];
+	if (snapshot.schemas.length) {
+		imports.add('firebirdSchema');
+		for (const [schema, v] of schemaVars) blocks.push(`export const ${v} = firebirdSchema(${str(nameOf(schema))});`);
+	}
+
+	for (const table of tables) {
+		const key = tableKey(table);
+		const props = columnProps.get(key)!;
+		const prop = (column: string) => `t.${props.get(column) ?? column}`;
+		const pk = table.primaryKey;
+		const inlinePk = pk && pk.columns.length === 1 && pk.name === shortName(`${table.name}_PKEY`) && upper;
+
+		const columnLines = Object.values(table.columns).map((column) => {
+			const b = builder(column, nameOf(column.name));
+			for (const i of b.imports) imports.add(i);
+			let call = b.call;
+			if (inlinePk && pk!.columns[0] === column.name) call += '.primaryKey()';
+			if (column.identity === 'byDefault') call += '.generatedByDefaultAsIdentity()';
+			else if (column.identity === 'always') call += '.generatedAlwaysAsIdentity()';
+			else if (column.notNull && !(inlinePk && pk!.columns[0] === column.name)) call += '.notNull()';
+			if (column.default !== undefined && !column.identity) {
+				const d = defaultCall(column, b);
+				usesSql ||= d.sql;
+				call += d.call;
+			}
+			return `\t${props.get(column.name)}: ${call},`;
+		});
+
+		const extras: string[] = [];
+		if (pk && !inlinePk) {
+			imports.add('primaryKey');
+			extras.push(`primaryKey({ name: ${str(nameOf(pk.name))}, columns: [${pk.columns.map(prop).join(', ')}] })`);
+		}
+		for (const u of Object.values(table.uniques)) {
+			imports.add('unique');
+			extras.push(`unique(${str(nameOf(u.name))}).on(${u.columns.map(prop).join(', ')})`);
+		}
+		for (const index of Object.values(table.indexes)) {
+			const fn = index.unique ? 'uniqueIndex' : 'index';
+			imports.add(fn);
+			const columns = index.columns.map((c) => (index.descending ? `${prop(c)}.desc()` : prop(c))).join(', ');
+			let call = `${fn}(${str(nameOf(index.name))}).on(${columns})`;
+			if (index.where) {
+				usesSql = true;
+				call += `.where(sql\`${tpl(index.where)}\`)`;
+			}
+			extras.push(call);
+		}
+		for (const c of Object.values(table.checks)) {
+			imports.add('check');
+			usesSql = true;
+			extras.push(`check(${str(nameOf(c.name))}, sql\`${tpl(c.value)}\`)`);
+		}
+		for (const fk of Object.values(table.foreignKeys)) {
+			imports.add('foreignKey');
+			const targetKey = tableKey({ name: fk.tableTo, schema: fk.schemaTo });
+			const targetVar = tableVars.get(targetKey);
+			if (!targetVar) {
+				warnings.push(`${key}: foreign key ${fk.name} references ${targetKey}, which was not pulled; left out`);
+				continue;
+			}
+			const targetProps = columnProps.get(targetKey)!;
+			const target = (c: string) => (targetKey === key ? prop(c) : `${targetVar}.${targetProps.get(c) ?? c}`);
+			let call = `foreignKey({ name: ${str(nameOf(fk.name))}, columns: [${fk.columns.map(prop).join(', ')}], foreignColumns: [${fk.columnsTo.map(target).join(', ')}] })`;
+			if (fk.onDelete !== 'no action') call += `.onDelete(${str(fk.onDelete)})`;
+			if (fk.onUpdate !== 'no action') call += `.onUpdate(${str(fk.onUpdate)})`;
+			extras.push(call);
+		}
+
+		const v = tableVars.get(key)!;
+		const factory = table.schema ? `${schemaVars.get(table.schema)}.table` : 'firebirdTable';
+		if (!table.schema) imports.add('firebirdTable');
+		const extra = extras.length ? `, (t) => [\n\t${extras.join(',\n\t')},\n]` : '';
+		blocks.push(`export const ${v} = ${factory}(${str(nameOf(table.name))}, {\n${columnLines.join('\n')}\n}${extra});`);
+	}
+
+	if (unreachable.size) {
+		throw new Error(
+			`drizzle-firebird kit: names with lower-case letters (${[...unreachable].slice(0, 5).join(', ')}${unreachable.size > 5 ? ', …' : ''}) ` +
+				"can't be written with identifierCase 'upper', which upper-cases them. Pull with identifierCase: 'preserve' " +
+				"and use the same option in drizzle().",
+		);
+	}
+
+	const header = [
+		'// Generated by drizzle-firebird pull. Edit freely: `drizzle-firebird generate` diffs it against the database snapshot.',
+	];
+	if (usesSql) header.push("import { sql } from 'drizzle-orm';");
+	header.push(`import { ${[...imports].sort().join(', ')} } from 'drizzle-firebird';`);
+	if (imports.has('customType')) {
+		header.push(
+			'',
+			'/** A column of a Firebird type drizzle-firebird has no builder for, kept as it is. */',
+			'const firebirdType = (dataType: string) => customType<{ data: unknown; driverData: unknown }>({ dataType: () => dataType });',
+		);
+	}
+	return { source: `${header.join('\n')}\n\n${blocks.join('\n\n')}\n`, warnings };
+}

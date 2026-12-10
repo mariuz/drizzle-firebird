@@ -353,6 +353,35 @@ SET TERM ; ^
 - **Options:** `migrationsTable` renames the tracking table. Run one migrator at a time; there is no lock against concurrent runs.
 - **In the browser** there is no folder to read: `migrate()` from `drizzle-firebird/wasm` takes the files' text instead. See [In the browser](#in-the-browser).
 
+### Generating migrations: the `drizzle-firebird` CLI
+
+drizzle-kit has no Firebird dialect, so drizzle-firebird ships its own small CLI. It covers drizzle-kit's `generate`, `pull` and `migrate`:
+
+```ts
+// drizzle-firebird.config.ts
+import { defineConfig } from 'drizzle-firebird/kit';
+
+export default defineConfig({
+  schema: './src/db/schema.ts', // a file, a folder, or a list of them
+  out: './drizzle',
+  dbCredentials: { host: 'localhost', database: '/data/app.fdb', user: 'SYSDBA', password: 'masterkey' }, // or a firebird:// URI
+  // identifierCase, casing and migrationsTable: the same values you pass to drizzle() and migrate()
+});
+```
+
+```sh
+npx drizzle-firebird generate --name add_email   # drizzle/0001_add_email.sql from what changed in the schema
+npx drizzle-firebird migrate                     # apply it (same as migrate() above)
+npx drizzle-firebird pull                        # write the database's tables as a schema module
+```
+
+- **generate** compares your schema with the snapshot of the last migration (`drizzle/meta/*.json`) and writes the DDL in drizzle-kit's layout: tables, columns (type, `NOT NULL`, default, identity), primary keys, unique constraints, foreign keys, indexes (descending, partial on Firebird 5), checks, and Firebird 6 schemas. It prints warnings for anything that can lose data. **Read the SQL before you apply it:** a renamed table or column comes out as a drop and an add, so rewrite it as `ALTER TABLE … ALTER COLUMN … TO …` to keep the data. `--custom` writes an empty migration to fill in by hand (triggers, procedures, data fixes).
+- **pull** reads the system tables and writes the schema module (the config's `schema` file, or `--out`). When the migrations folder is empty it also records a baseline, so the next `generate` only holds what you change after that. Computed columns and expression indexes are left out with a warning.
+- Schema files written in TypeScript are loaded with [esbuild](https://esbuild.github.io) (`npm i -D esbuild`). On Node 22.18 and later, files that need no transpiling also load without it.
+- Names drizzle derives (`users_email_unique`, foreign key names, …) are shortened to Firebird 3's 31-character limit, with a hash suffix so they stay stable.
+- Not generated: identity changes, generated (computed) columns, expression indexes. Change those with `--custom`.
+- The same steps are functions in `drizzle-firebird/kit` (`generate`, `pull`, `migrate`, `diffSnapshots`, `introspect`, `generateSchemaSource`), for your own tooling.
+
 ## How it works
 
 Firebird and PostgreSQL share a lot of SQL, so drizzle-firebird reuses drizzle's pg-core query builders and swaps in a `FirebirdDialect` that rewrites the parts that differ, plus a session on top of node-firebird:
@@ -399,7 +428,7 @@ The overhead column is the median of paired differences (each drizzle run minus 
 
 ## Limitations
 
-- **No drizzle-kit.** drizzle-kit has no Firebird dialect, so it can't generate DDL from your schema or diff it. Write the migrations yourself and apply them with [`migrate()`](#migrations).
+- **No drizzle-kit.** drizzle-kit has no Firebird dialect; use the [`drizzle-firebird` CLI](#generating-migrations-the-drizzle-firebird-cli) instead. It has no `push`, `studio` or `check`, and it does not detect renames.
 - Not supported by Firebird, and rejected with a clear error: upserts on `insert … select`, `UPDATE … FROM`, `INTERSECT`/`EXCEPT`, `DISTINCT ON`, `FOR SHARE`, `WITH … INSERT`. NOWAIT is a transaction option (`{ wait: false }`).
 - `RETURNING` on an `UPDATE`/`DELETE` that touches more than one row needs Firebird 5. (Multi-row *inserts* with `returning()` work on every version, since each row is its own statement.)
 - Untyped parameters in a select list (`select ? from …`) fail with "Data type unknown"; wrap them in `cast(… as …)`.

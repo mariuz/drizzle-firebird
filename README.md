@@ -26,7 +26,7 @@ const rows = await db.select().from(users).where(eq(users.id, ann.id)).limit(10)
 npm install drizzle-firebird drizzle-orm node-firebird
 ```
 
-`drizzle-orm` and `node-firebird` (2.22.1 or later) are peer dependencies. The package works with both `import` and `require()`.
+`drizzle-orm` and `node-firebird` (2.23.1 or later) are peer dependencies. The package works with both `import` and `require()`.
 
 ## Connecting
 
@@ -101,8 +101,6 @@ export const settings = firebirdTable('settings', { key: varchar('key', { length
 ```
 
 Tables declared with `firebirdTable()` stay unqualified. The server resolves them through the connection's search path, `PUBLIC` by default; set it with node-firebird's `searchPath` or `defaultSchema` connection options. Schema names follow [identifier case](#identifier-case) like any other name. Joins, upserts, `RETURNING`, relational queries and migrations work with schema-qualified tables.
-
-On Firebird 6, `uuid()` columns (`CHAR(16) CHARACTER SET OCTETS`) need a node-firebird release that sends binary values as OCTETS. Older versions send them as connection-charset text, which Firebird 6 rejects with "Malformed string".
 
 ### Identifier case
 

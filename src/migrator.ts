@@ -57,7 +57,7 @@ export function readMigrations(folder: string): FirebirdMigration[] {
  * an applied file changes, migrate() throws instead of running anything.
  * Run one migrator at a time: there is no lock against concurrent runs.
  */
-export async function migrate(db: FirebirdDatabase, config: FirebirdMigrationConfig): Promise<FirebirdMigration[]> {
+export async function migrate(db: FirebirdDatabase<any, any>, config: FirebirdMigrationConfig): Promise<FirebirdMigration[]> {
 	const migrations = readMigrations(config.migrationsFolder);
 	const tableName = config.migrationsTable ?? '__drizzle_migrations';
 	const table = sql.identifier(tableName);
@@ -101,7 +101,7 @@ export async function migrate(db: FirebirdDatabase, config: FirebirdMigrationCon
 	return pending;
 }
 
-async function ensureMigrationsTable(db: FirebirdDatabase, tableName: string): Promise<void> {
+async function ensureMigrationsTable(db: FirebirdDatabase<any, any>, tableName: string): Promise<void> {
 	// Firebird has no CREATE TABLE IF NOT EXISTS; look the table up under the
 	// name the dialect will actually use (upper-cased by default).
 	const quoted = (db as unknown as { dialect: { escapeName(name: string): string } }).dialect.escapeName(tableName);

@@ -15,3 +15,17 @@ type IsAny<T> = 0 extends 1 & T ? true : false;
 type Row = Awaited<ReturnType<typeof rows>>[number];
 export const notAny: [IsAny<typeof db>, IsAny<typeof t.$inferSelect>, IsAny<Row['big']>] = [false, false, false];
 export const big: bigint | null = null as unknown as (typeof t.$inferSelect)['big'];
+
+// Relational queries, schemas, iterate() and migrate() with a schema-aware db.
+import { relations } from 'drizzle-orm';
+import { firebirdSchema, iterate, migrate } from 'drizzle-firebird';
+const sales = firebirdSchema('sales');
+const orders = sales.table('orders', { id: integer('id').primaryKey(), tId: integer('t_id').notNull() });
+const ordersRelations = relations(orders, ({ one }) => ({ t: one(t, { fields: [orders.tId], references: [t.id] }) }));
+const withSchema = drizzle(attachment, { schema: { t, orders, ordersRelations } });
+export async function relational(): Promise<number | undefined> {
+	await migrate(withSchema, { migrationsFolder: './migrations' });
+	for await (const row of iterate(withSchema.select().from(orders))) return row.tId;
+	const first = await withSchema.query.orders.findFirst({ with: { t: true } });
+	return first?.t.id;
+}

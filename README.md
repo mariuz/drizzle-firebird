@@ -17,7 +17,7 @@ const [ann] = await db.insert(users).values({ name: 'Ann' }).returning();
 const rows = await db.select().from(users).where(eq(users.id, ann.id)).limit(10);
 ```
 
-> **Status: early (0.x).** The core query builder works and is tested against Firebird 3, 4 and 5.
+> **Status: early (0.x).** The core query builder works and is tested against Firebird 3, 4, 5 and 6 (snapshot).
 > drizzle-kit (schema diffing and DDL generation) is not supported yet; SQL migrations run with [`migrate()`](#migrations). See [Limitations](#limitations).
 
 ## Install
@@ -85,6 +85,25 @@ Time-zone columns accept any Firebird zone literal on input (`'2026-06-01 12:00 
 
 Constraints and modifiers work as usual: `.primaryKey()`, `.notNull()`, `.default()`, `.$defaultFn()`, `.generatedByDefaultAsIdentity()` (Firebird 3+), `.generatedAlwaysAsIdentity()` (Firebird 4+), `index()`, `unique()`, `foreignKey()`.
 
+### Schemas (Firebird 6)
+
+Firebird 6 adds SQL schemas. Declare tables on a `firebirdSchema()` to have them qualified:
+
+```ts
+import { firebirdSchema, firebirdTable, integer, varchar } from 'drizzle-firebird';
+
+const sales = firebirdSchema('sales');
+export const orders = sales.table('orders', { id: integer('id').primaryKey(), total: integer('total') });
+// select "ID", "TOTAL" from "SALES"."ORDERS" ...
+
+export const settings = firebirdTable('settings', { key: varchar('key', { length: 40 }).primaryKey() });
+// unqualified: resolved through the connection's search path
+```
+
+Tables declared with `firebirdTable()` stay unqualified. The server resolves them through the connection's search path, `PUBLIC` by default; set it with node-firebird's `searchPath` or `defaultSchema` connection options. Schema names follow [identifier case](#identifier-case) like any other name. Joins, upserts, `RETURNING`, relational queries and migrations work with schema-qualified tables.
+
+On Firebird 6, `uuid()` columns (`CHAR(16) CHARACTER SET OCTETS`) need a node-firebird release that sends binary values as OCTETS. Older versions send them as connection-charset text, which Firebird 6 rejects with "Malformed string".
+
 ### Identifier case
 
 Firebird stores unquoted identifiers in upper case. By default drizzle-firebird upper-cases every simple name and quotes it, so
@@ -144,7 +163,7 @@ startingWith(users.name, 'An')   // name starting with ? (can use an index)
 
 ### Upserts
 
-`onConflictDoUpdate` and `onConflictDoNothing` become a Firebird `MERGE`, one per row, on Firebird 3, 4 and 5:
+`onConflictDoUpdate` and `onConflictDoNothing` become a Firebird `MERGE`, one per row, on every supported version:
 
 ```ts
 import { excluded } from 'drizzle-firebird';
@@ -330,7 +349,7 @@ The overhead column is the median of paired differences (each drizzle run minus 
 
 ```sh
 npm install
-docker compose up -d                 # Firebird 3, 4 and 5 on ports 33053, 33054, 33055
+docker compose up -d                 # Firebird 3, 4, 5 and 6 on ports 33053, 33054, 33055, 33056
 FIREBIRD_PORT=33055 npm test         # unit + integration tests
 npm run test:unit                    # SQL generation only, no server needed
 npm run typecheck && npm run build

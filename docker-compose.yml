@@ -1,4 +1,4 @@
-# Local test servers: FIREBIRD_PORT=33053|33054|33055 npm test
+# Local test servers: FIREBIRD_PORT=33053|33054|33055|33056 npm test
 services:
   firebird3:
     image: firebirdsql/firebird:3
@@ -12,3 +12,7 @@ services:
     image: firebirdsql/firebird:5
     environment: { FIREBIRD_ROOT_PASSWORD: masterkey }
     ports: ['33055:3050']
+  firebird6:
+    image: firebirdsql/firebird:6-snapshot
+    environment: { FIREBIRD_ROOT_PASSWORD: masterkey }
+    ports: ['33056:3050']

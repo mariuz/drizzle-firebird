@@ -1,5 +1,5 @@
 import { entityKind, is } from 'drizzle-orm/entity';
-import { Param, SQL, sql, type Query } from 'drizzle-orm/sql';
+import { Param, Placeholder, SQL, sql, type Query } from 'drizzle-orm/sql';
 import * as drizzleUtils from 'drizzle-orm/utils';
 
 const { getTableColumns } = drizzleUtils;
@@ -84,6 +84,26 @@ const SIMPLE_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_$]*$/;
  *   database default (Firebird < 5 has neither multi-row `VALUES` nor
  *   `DEFAULT` in a values list).
  */
+/** Columns and values of each row of a multi-row insert, for {@link FirebirdDialect.sqlToQuery}. */
+const insertRows = new WeakMap<SQL, { shape: PgColumn[]; values: (Param | SQL)[] }>();
+
+function sameColumns(a: PgColumn[], b: PgColumn[]): boolean {
+	return a.length === b.length && a.every((col, i) => col === b[i]);
+}
+
+/** Driver values of a row, or undefined when it holds anything but plain values (SQL, placeholders). */
+function plainParams(values: (Param | SQL)[]): unknown[] | undefined {
+	const params: unknown[] = [];
+	for (const value of values) {
+		// instanceof rather than is(): this runs for every value of every row
+		if (!(value instanceof Param) || value.value instanceof Placeholder) return undefined;
+		const mapped = value.value === null ? null : value.encoder.mapToDriverValue(value.value);
+		if (mapped instanceof SQL) return undefined;
+		params.push(mapped);
+	}
+	return params;
+}
+
 export class FirebirdDialect extends PgDialect {
 	static override readonly [entityKind]: string = 'FirebirdDialect';
 
@@ -247,7 +267,9 @@ export class FirebirdDialect extends PgDialect {
 			const body = names.length
 				? sql` (${sql.join(names, sql`, `)})${overridingSql} values (${sql.join(values, sql`, `)})`
 				: sql` default values`;
-			return sql`insert into ${table}${body}${returningSql}`;
+			const statement = sql`insert into ${table}${body}${returningSql}`;
+			if (rows.length > 1) insertRows.set(statement, { shape: valueColumns, values });
+			return statement;
 		});
 
 		return statements.length === 1 ? statements[0]! : new FirebirdStatementList(statements);
@@ -307,7 +329,19 @@ export class FirebirdDialect extends PgDialect {
 
 	override sqlToQuery(sqlObj: SQL, invokeSource?: 'indexes' | undefined): FirebirdQuery {
 		if (is(sqlObj, FirebirdStatementList)) {
-			const statements = sqlObj.statements.map((s) => super.sqlToQuery(s, invokeSource));
+			// Multi-row inserts: rows with the same columns share the SQL text; only their values are mapped.
+			const templates: { shape: PgColumn[]; query: Query }[] = [];
+			const statements = sqlObj.statements.map((s) => {
+				const row = insertRows.get(s);
+				const params = row && plainParams(row.values);
+				if (row && params) {
+					const template = templates.find((t) => sameColumns(t.shape, row.shape));
+					if (template) return { sql: template.query.sql, params };
+				}
+				const query = super.sqlToQuery(s, invokeSource);
+				if (row && params && query.params.length === params.length) templates.push({ shape: row.shape, query });
+				return query;
+			});
 			return {
 				sql: statements.map((s) => s.sql).join(';\n'),
 				params: statements.flatMap((s) => s.params),

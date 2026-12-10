@@ -6,7 +6,8 @@
   },
   "include": [
     "src",
-    "test"
+    "test",
+    "bench"
   ],
   "exclude": [
     "test/package"

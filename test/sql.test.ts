@@ -87,6 +87,26 @@ describe('SQL generation', () => {
 		expect(q.params).toEqual([1, 'A', 2, 'B', 'Cluj']);
 	});
 
+	it('reuses the SQL of rows with the same columns, mapping only their values', () => {
+		const at = new Date(Date.UTC(2026, 0, 2, 3, 4, 5));
+		const rows = [
+			{ id: 1, name: 'A', createdAt: at },
+			{ id: 2, name: 'B', city: 'Cluj' },
+			{ id: 3, name: sql`upper(${'c'})`, createdAt: null },
+			{ id: 4, name: 'D', createdAt: at },
+			{ id: sql.placeholder('id'), name: 'E', city: 'Iasi' },
+			{ id: 6, name: 'F', city: 'Arad' },
+		];
+		const q = db.insert(users).values(rows as any).toSQL() as { statements?: { sql: string; params: unknown[] }[] };
+		// each row built on its own gives the same statements
+		const separately = rows.map((row) => db.insert(users).values(row as any).toSQL());
+		expect(q.statements!.map((s) => s.sql)).toEqual(separately.map((s) => s.sql));
+		expect(q.statements!.map((s) => s.params)).toEqual(separately.map((s) => s.params));
+		expect(q.statements![3]!.sql).toBe(q.statements![0]!.sql);
+		expect(q.statements![3]!.params).toEqual([4, 'D', separately[3]!.params[2]]);
+		expect(q.statements![2]!.sql).toContain('upper(?)');
+	});
+
 	it('rejects unsupported statements', () => {
 		expect(() => db.update(users).set({ name: 'x' }).from(users).toSQL()).toThrow(/FROM/);
 	});

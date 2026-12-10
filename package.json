@@ -60,8 +60,8 @@
   },
   "peerDependencies": {
     "drizzle-orm": ">=0.44.0 <1.0.0",
-    "node-firebird": ">=2.23.1",
-    "firebird-wasm": ">=0.30.0"
+    "firebird-wasm": ">=0.30.0",
+    "node-firebird": ">=2.24.0"
   },
   "peerDependenciesMeta": {
     "node-firebird": {
@@ -76,7 +76,7 @@
     "drizzle-orm": "^0.45.4",
     "esbuild": "^0.28.2",
     "firebird-wasm": "^0.30.0",
-    "node-firebird": "^2.23.1",
+    "node-firebird": "^2.24.0",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"

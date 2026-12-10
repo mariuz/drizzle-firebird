@@ -13,8 +13,6 @@ import { FirebirdWasmClient } from '../src/wasm-client.js';
  */
 export const wasm = !!process.env.FIREBIRD_WASM;
 export const browser = process.env.FIREBIRD_WASM === 'browser';
-/** node-firebird's wasm backend (FIREBIRD_WASM=1), not the browser path. */
-export const nodeWasm = wasm && !browser;
 
 /** Connection used by the integration tests. Override with FIREBIRD_* env variables. */
 export const connection: Firebird.Options = wasm

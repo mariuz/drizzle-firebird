@@ -26,7 +26,7 @@ const rows = await db.select().from(users).where(eq(users.id, ann.id)).limit(10)
 npm install drizzle-firebird drizzle-orm node-firebird
 ```
 
-`drizzle-orm` and `node-firebird` (2.23.1 or later) are peer dependencies. The package works with both `import` and `require()`. In the browser you need `firebird-wasm` instead of `node-firebird`: see [In the browser](#in-the-browser).
+`drizzle-orm` and `node-firebird` (2.24.0 or later) are peer dependencies. The package works with both `import` and `require()`. In the browser you need `firebird-wasm` instead of `node-firebird`: see [In the browser](#in-the-browser).
 
 ## Connecting
 
@@ -78,7 +78,6 @@ Everything else is the same API: queries, relational queries, upserts, batches, 
 Differences from a server:
 - `iterate()` reads the result whole and then yields its rows, because the engine has no cursor streaming.
 - firebird-wasm 0.30 has no time zone region data, so the engine treats a region such as `'Europe/Bucharest'` as UTC. Offsets such as `'+02:00'` are exact.
-- node-firebird 2.23 returns `TIMESTAMP`/`TIME WITH TIME ZONE` values as strings, not `Date`s, and ignores the `searchPath` / `defaultSchema` options. Both are fixed in node-firebird's next release ([hgourvest/node-firebird#469](https://github.com/hgourvest/node-firebird/pull/469)).
 
 ### In the browser
 

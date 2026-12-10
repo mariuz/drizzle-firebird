@@ -4,3 +4,4 @@ dist/
 *.fdb
 *.log
 coverage/
+test/.tmp-kit/

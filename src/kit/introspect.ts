@@ -1,0 +1,266 @@
+import {
+	emptySnapshot,
+	tableKey,
+	type FirebirdReferentialAction,
+	type FirebirdSnapshot,
+	type FirebirdTableSnapshot,
+} from './snapshot.js';
+
+/*
+ * Read a database's structure from its system tables into a snapshot. The
+ * rows of each system table are fetched once and joined here, so the same
+ * code reads Firebird 3, 4, 5 and 6 (where every name also has a schema).
+ */
+
+/** Runs a query and returns rows as objects (node-firebird `queryAsync` with blobAsText). */
+export type FirebirdIntrospectionQuery = (sql: string) => Promise<Array<Record<string, unknown>>>;
+
+export interface FirebirdIntrospectOptions {
+	/** Tables to leave out, as stored (e.g. the migrations table). */
+	exclude?: string[];
+}
+
+const str = (v: unknown): string | undefined => (v === null || v === undefined ? undefined : String(v).trim());
+const num = (v: unknown): number | undefined => (v === null || v === undefined ? undefined : Number(v));
+
+const RULES: Record<string, FirebirdReferentialAction> = {
+	CASCADE: 'cascade',
+	'SET NULL': 'set null',
+	'SET DEFAULT': 'set default',
+	RESTRICT: 'no action',
+	'NO ACTION': 'no action',
+};
+
+function fieldType(f: Record<string, unknown>, charsetOf: (id: number) => string | undefined, defaultCharset: string): string {
+	const type = num(f.FIELD_TYPE)!;
+	const sub = num(f.FIELD_SUB_TYPE) ?? 0;
+	const scale = -(num(f.FIELD_SCALE) ?? 0);
+	const precision = num(f.FIELD_PRECISION);
+	const charset = () => {
+		const id = num(f.CHARACTER_SET_ID);
+		const name = id === undefined ? undefined : charsetOf(id);
+		return name && name !== defaultCharset ? ` CHARACTER SET ${name}` : '';
+	};
+	switch (type) {
+		case 7:
+		case 8:
+		case 16:
+		case 26:
+			if (sub === 1 || sub === 2 || scale > 0) {
+				return `${sub === 2 ? 'DECIMAL' : 'NUMERIC'}(${precision ?? 18}, ${scale})`;
+			}
+			return { 7: 'SMALLINT', 8: 'INTEGER', 16: 'BIGINT', 26: 'INT128' }[type]!;
+		case 10:
+			return 'FLOAT';
+		case 27:
+			return 'DOUBLE PRECISION';
+		case 12:
+			return 'DATE';
+		case 13:
+			return 'TIME';
+		case 35:
+			return 'TIMESTAMP';
+		case 28:
+			return 'TIME WITH TIME ZONE';
+		case 29:
+			return 'TIMESTAMP WITH TIME ZONE';
+		case 23:
+			return 'BOOLEAN';
+		case 24:
+			return 'DECFLOAT(16)';
+		case 25:
+			return 'DECFLOAT(34)';
+		case 14:
+			return `CHAR(${num(f.CHARLEN) ?? num(f.FIELD_LENGTH)})${charset()}`;
+		case 37:
+			return `VARCHAR(${num(f.CHARLEN) ?? num(f.FIELD_LENGTH)})${charset()}`;
+		case 261:
+			return sub === 1 ? 'BLOB SUB_TYPE TEXT' : sub === 0 ? 'BLOB SUB_TYPE BINARY' : `BLOB SUB_TYPE ${sub}`;
+		default:
+			return `UNKNOWN(${type})`;
+	}
+}
+
+/** `DEFAULT 'x'` → `'x'` */
+function defaultSource(source: string | undefined): string | undefined {
+	return source?.replace(/^\s*default\s+/i, '').trim() || undefined;
+}
+
+/** `CHECK (x > 0)` → `x > 0` */
+function checkSource(source: string): string {
+	const body = source.trim().replace(/^check\s*/i, '');
+	return body.startsWith('(') && body.endsWith(')') ? body.slice(1, -1).trim() : body;
+}
+
+export interface FirebirdIntrospection {
+	snapshot: FirebirdSnapshot;
+	/** Server major version. */
+	major: number;
+	warnings: string[];
+}
+
+export async function introspect(query: FirebirdIntrospectionQuery, options: FirebirdIntrospectOptions = {}): Promise<FirebirdIntrospection> {
+	const [info] = await query(
+		`select rdb$get_context('SYSTEM', 'ENGINE_VERSION') as V, trim(rdb$character_set_name) as CS from rdb$database`,
+	);
+	const major = Number(String(info!.V).split('.')[0]);
+	const defaultCharset = str(info!.CS) ?? 'NONE';
+	const schemas = major >= 6;
+	const s = (alias: string, as = 'SCHEMA_NAME', column = 'rdb$schema_name') => (schemas ? `, trim(${alias}.${column}) as ${as}` : '');
+	const exclude = new Set(options.exclude ?? []);
+	const warnings: string[] = [];
+
+	const charsets = new Map<number, string>();
+	for (const r of await query('select rdb$character_set_id as ID, trim(rdb$character_set_name) as NAME from rdb$character_sets')) {
+		charsets.set(Number(r.ID), String(r.NAME).trim());
+	}
+
+	/** A name qualified by its schema on Firebird 6. */
+	const k = (r: Record<string, unknown>, name: unknown, schemaField = 'SCHEMA_NAME') =>
+		`${schemas ? str(r[schemaField]) : ''}\0${str(name)}`;
+	const schemaOf = (r: Record<string, unknown>, field = 'SCHEMA_NAME') => {
+		const v = schemas ? str(r[field]) : undefined;
+		return v && v !== 'PUBLIC' ? v : undefined;
+	};
+
+	const snapshot = emptySnapshot();
+	const tables = new Map<string, FirebirdTableSnapshot>();
+	const relations = await query(
+		`select trim(r.rdb$relation_name) as NAME${s('r')} from rdb$relations r
+		 where coalesce(r.rdb$system_flag, 0) = 0 and r.rdb$view_blr is null and coalesce(r.rdb$relation_type, 0) = 0
+		 order by r.rdb$relation_name`,
+	);
+	for (const r of relations) {
+		const name = str(r.NAME)!;
+		if (exclude.has(name)) continue;
+		const schema = schemaOf(r);
+		if (schema && !snapshot.schemas.includes(schema)) snapshot.schemas.push(schema);
+		tables.set(k(r, name), { name, schema, columns: {}, uniques: {}, foreignKeys: {}, indexes: {}, checks: {} });
+	}
+	const tableOf = (r: Record<string, unknown>, field = 'RELATION_NAME') => tables.get(k(r, r[field]));
+
+	const fields = await query(
+		`select trim(rf.rdb$relation_name) as RELATION_NAME, trim(rf.rdb$field_name) as NAME, rf.rdb$null_flag as NULL_FLAG,
+		        rf.rdb$default_source as DEFAULT_SOURCE, rf.rdb$identity_type as IDENTITY_TYPE,
+		        f.rdb$field_type as FIELD_TYPE, f.rdb$field_sub_type as FIELD_SUB_TYPE, f.rdb$field_length as FIELD_LENGTH,
+		        f.rdb$field_precision as FIELD_PRECISION, f.rdb$field_scale as FIELD_SCALE, f.rdb$character_length as CHARLEN,
+		        f.rdb$character_set_id as CHARACTER_SET_ID, f.rdb$null_flag as DOMAIN_NULL_FLAG, f.rdb$default_source as DOMAIN_DEFAULT_SOURCE,
+		        f.rdb$computed_source as COMPUTED_SOURCE${s('rf')}
+		 from rdb$relation_fields rf
+		 join rdb$fields f on f.rdb$field_name = rf.rdb$field_source${schemas ? ' and f.rdb$schema_name = rf.rdb$field_source_schema_name' : ''}
+		 where coalesce(rf.rdb$system_flag, 0) = 0
+		 order by rf.rdb$relation_name, rf.rdb$field_position`,
+	);
+	for (const f of fields) {
+		const table = tableOf(f);
+		if (!table) continue;
+		const name = str(f.NAME)!;
+		if (f.COMPUTED_SOURCE) {
+			warnings.push(`${tableKey(table)}.${name}: computed columns are not supported yet; left out`);
+			continue;
+		}
+		const identity = num(f.IDENTITY_TYPE);
+		const def = defaultSource(str(f.DEFAULT_SOURCE) ?? str(f.DOMAIN_DEFAULT_SOURCE));
+		table.columns[name] = {
+			name,
+			type: fieldType(f, (id) => charsets.get(id), defaultCharset),
+			notNull: num(f.NULL_FLAG) === 1 || num(f.DOMAIN_NULL_FLAG) === 1,
+			...(identity === undefined && def !== undefined ? { default: def } : {}),
+			...(identity === 0 ? { identity: 'always' as const } : identity === 1 ? { identity: 'byDefault' as const } : {}),
+		};
+	}
+
+	const segments = new Map<string, string[]>();
+	for (const r of await query(
+		`select trim(rdb$index_name) as INDEX_NAME, trim(rdb$field_name) as FIELD_NAME${s('i', 'SCHEMA_NAME')} from rdb$index_segments i order by rdb$index_name, rdb$field_position`,
+	)) {
+		const key = k(r, r.INDEX_NAME);
+		segments.set(key, [...(segments.get(key) ?? []), str(r.FIELD_NAME)!]);
+	}
+
+	const constraints = await query(
+		`select trim(c.rdb$constraint_name) as NAME, trim(c.rdb$constraint_type) as TYPE, trim(c.rdb$relation_name) as RELATION_NAME,
+		        trim(c.rdb$index_name) as INDEX_NAME${s('c')}
+		 from rdb$relation_constraints c`,
+	);
+	const byName = new Map(constraints.map((c) => [k(c, c.NAME), c]));
+	const constraintIndexes = new Set(constraints.filter((c) => c.INDEX_NAME).map((c) => k(c, c.INDEX_NAME)));
+	const refs = new Map(
+		(
+			await query(
+				`select trim(rdb$constraint_name) as NAME, trim(rdb$const_name_uq) as UQ, trim(rdb$update_rule) as UPDATE_RULE,
+				        trim(rdb$delete_rule) as DELETE_RULE${s('r')}${s('r', 'UQ_SCHEMA_NAME', 'rdb$const_schema_name_uq')}
+				 from rdb$ref_constraints r`,
+			)
+		).map((r) => [k(r, r.NAME), r]),
+	);
+	const checkTriggers = new Map<string, string>();
+	for (const r of await query(
+		`select trim(cc.rdb$constraint_name) as NAME, t.rdb$trigger_source as SOURCE${s('cc')}
+		 from rdb$check_constraints cc join rdb$triggers t on t.rdb$trigger_name = cc.rdb$trigger_name${schemas ? ' and t.rdb$schema_name = cc.rdb$schema_name' : ''}`,
+	)) {
+		if (r.SOURCE) checkTriggers.set(k(r, r.NAME), String(r.SOURCE));
+	}
+
+	for (const c of constraints) {
+		const table = tableOf(c);
+		if (!table) continue;
+		const name = str(c.NAME)!;
+		const columns = segments.get(k(c, c.INDEX_NAME)) ?? [];
+		switch (str(c.TYPE)) {
+			case 'PRIMARY KEY':
+				table.primaryKey = { name, columns };
+				break;
+			case 'UNIQUE':
+				table.uniques[name] = { name, columns };
+				break;
+			case 'CHECK': {
+				const source = checkTriggers.get(k(c, c.NAME));
+				if (source) table.checks[name] = { name, value: checkSource(source) };
+				break;
+			}
+			case 'FOREIGN KEY': {
+				const ref = refs.get(k(c, c.NAME));
+				const target = ref && byName.get(k(ref, ref.UQ, 'UQ_SCHEMA_NAME'));
+				if (!ref || !target) break;
+				const schemaTo = schemaOf(target);
+				table.foreignKeys[name] = {
+					name,
+					columns,
+					tableTo: str(target.RELATION_NAME)!,
+					...(schemaTo ? { schemaTo } : {}),
+					columnsTo: segments.get(k(target, target.INDEX_NAME)) ?? [],
+					onDelete: RULES[str(ref.DELETE_RULE) ?? ''] ?? 'no action',
+					onUpdate: RULES[str(ref.UPDATE_RULE) ?? ''] ?? 'no action',
+				};
+				break;
+			}
+		}
+	}
+
+	for (const i of await query(
+		`select trim(i.rdb$index_name) as NAME, trim(i.rdb$relation_name) as RELATION_NAME, i.rdb$unique_flag as UNIQUE_FLAG,
+		        i.rdb$index_type as INDEX_TYPE, i.rdb$expression_source as EXPRESSION_SOURCE
+		        ${major >= 5 ? ', i.rdb$condition_source as CONDITION_SOURCE' : ''}${s('i')}
+		 from rdb$indices i where coalesce(i.rdb$system_flag, 0) = 0`,
+	)) {
+		const table = tableOf(i);
+		if (!table || constraintIndexes.has(k(i, i.NAME))) continue;
+		const name = str(i.NAME)!;
+		if (i.EXPRESSION_SOURCE) {
+			warnings.push(`${tableKey(table)}: expression index ${name} is not supported yet; left out`);
+			continue;
+		}
+		const where = str(i.CONDITION_SOURCE)?.replace(/^where\s+/i, '');
+		table.indexes[name] = {
+			name,
+			columns: segments.get(k(i, i.NAME)) ?? [],
+			unique: num(i.UNIQUE_FLAG) === 1,
+			descending: num(i.INDEX_TYPE) === 1,
+			...(where ? { where } : {}),
+		};
+	}
+
+	for (const table of tables.values()) snapshot.tables[tableKey(table)] = table;
+	return { snapshot, major, warnings };
+}

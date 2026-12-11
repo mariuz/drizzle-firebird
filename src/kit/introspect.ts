@@ -134,6 +134,13 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 	const defaultCharset = str(info!.CS) ?? 'NONE';
 	const schemas = major >= 6;
 	const s = (alias: string, as = 'SCHEMA_NAME', column = 'rdb$schema_name') => (schemas ? `, trim(${alias}.${column}) as ${as}` : '');
+	/** SQL SECURITY (Firebird 4+): a column to select, then `{ sqlSecurity }` from the row. */
+	const sec = (alias: string) => (major >= 4 ? `, ${alias}.rdb$sql_security as SQL_SECURITY` : '');
+	const sqlSecurity = (r: Record<string, unknown>): { sqlSecurity?: 'definer' | 'invoker' } => {
+		const v = r.SQL_SECURITY;
+		if (v === null || v === undefined) return {};
+		return { sqlSecurity: v === true || Number(v) === 1 ? 'definer' : 'invoker' };
+	};
 	const exclude = new Set(options.exclude ?? []);
 	const warnings: string[] = [];
 
@@ -373,7 +380,7 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 	/* ---- triggers ---- */
 	for (const r of await query(
 		`select trim(t.rdb$trigger_name) as NAME, trim(t.rdb$relation_name) as RELATION_NAME, t.rdb$trigger_type as TRIGGER_TYPE,
-		        t.rdb$trigger_sequence as TRIGGER_POSITION, t.rdb$trigger_inactive as INACTIVE, t.rdb$trigger_source as SOURCE${s('t')}
+		        t.rdb$trigger_sequence as TRIGGER_POSITION, t.rdb$trigger_inactive as INACTIVE, t.rdb$trigger_source as SOURCE${sec('t')}${s('t')}
 		 from rdb$triggers t
 		 where coalesce(t.rdb$system_flag, 0) = 0 and t.rdb$relation_name is not null
 		   and not exists (select 1 from rdb$check_constraints c where c.rdb$trigger_name = t.rdb$trigger_name)
@@ -405,6 +412,7 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 			events: triggerEvents(events),
 			position: num(r.TRIGGER_POSITION) ?? 0,
 			active: num(r.INACTIVE) !== 1,
+			...sqlSecurity(r),
 			body: psql(source.replace(/^\s*as\b/i, '')),
 		};
 		snapshot.triggers![tableKey(trigger)] = trigger;
@@ -436,7 +444,7 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 
 	const procedures = new Map<string, FirebirdProcedureSnapshot>();
 	for (const r of await query(
-		`select trim(p.rdb$procedure_name) as NAME, p.rdb$procedure_source as SOURCE${s('p')}
+		`select trim(p.rdb$procedure_name) as NAME, p.rdb$procedure_source as SOURCE${sec('p')}${s('p')}
 		 from rdb$procedures p where coalesce(p.rdb$system_flag, 0) = 0 and p.rdb$package_name is null order by p.rdb$procedure_name`,
 	)) {
 		const name = str(r.NAME)!;
@@ -447,7 +455,7 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 			continue;
 		}
 		const schema = routineSchema(r);
-		procedures.set(k(r, name), { name, ...(schema ? { schema } : {}), input: [], output: [], body: psql(source) });
+		procedures.set(k(r, name), { name, ...(schema ? { schema } : {}), input: [], output: [], ...sqlSecurity(r), body: psql(source) });
 	}
 	for (const r of await query(
 		`select trim(p.rdb$procedure_name) as ROUTINE, trim(p.rdb$parameter_name) as NAME, p.rdb$parameter_type as PARAMETER_TYPE,
@@ -464,7 +472,7 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 	const functions = new Map<string, FirebirdFunctionSnapshot & { returnArgument: number }>();
 	for (const r of await query(
 		`select trim(f.rdb$function_name) as NAME, f.rdb$function_source as SOURCE, f.rdb$deterministic_flag as DETERMINISTIC_FLAG,
-		        f.rdb$return_argument as RETURN_ARGUMENT${s('f')}
+		        f.rdb$return_argument as RETURN_ARGUMENT${sec('f')}${s('f')}
 		 from rdb$functions f
 		 where coalesce(f.rdb$system_flag, 0) = 0 and f.rdb$package_name is null and coalesce(f.rdb$legacy_flag, 0) = 0
 		 order by f.rdb$function_name`,
@@ -483,6 +491,7 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 			input: [],
 			returns: '',
 			...(num(r.DETERMINISTIC_FLAG) === 1 ? { deterministic: true } : {}),
+			...sqlSecurity(r),
 			body: psql(source),
 			returnArgument: num(r.RETURN_ARGUMENT) ?? 0,
 		});
@@ -503,7 +512,7 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 
 	/* ---- packages ---- */
 	for (const r of await query(
-		`select trim(p.rdb$package_name) as NAME, p.rdb$package_header_source as HEADER, p.rdb$package_body_source as BODY${s('p')}
+		`select trim(p.rdb$package_name) as NAME, p.rdb$package_header_source as HEADER, p.rdb$package_body_source as BODY${sec('p')}${s('p')}
 		 from rdb$packages p where coalesce(p.rdb$system_flag, 0) = 0 order by p.rdb$package_name`,
 	)) {
 		const name = str(r.NAME)!;
@@ -515,7 +524,7 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 		}
 		const schema = routineSchema(r);
 		const body = str(r.BODY);
-		const pkg: FirebirdPackageSnapshot = { name, ...(schema ? { schema } : {}), header: psql(header), ...(body ? { body: psql(body) } : {}) };
+		const pkg: FirebirdPackageSnapshot = { name, ...(schema ? { schema } : {}), header: psql(header), ...sqlSecurity(r), ...(body ? { body: psql(body) } : {}) };
 		snapshot.packages![tableKey(pkg)] = pkg;
 	}
 

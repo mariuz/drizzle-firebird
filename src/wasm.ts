@@ -59,6 +59,7 @@ export type {
 	FirebirdDomainConfig,
 	FirebirdFunctionConfig,
 	FirebirdPackageConfig,
+	FirebirdSqlSecurity,
 	FirebirdParameter,
 	FirebirdProcedureConfig,
 	FirebirdTriggerConfig,

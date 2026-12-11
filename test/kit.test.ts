@@ -562,6 +562,81 @@ describe('kit: generate, apply, introspect', () => {
 		expect(after.snapshot.tables.PKG_ITEMS).toBeUndefined();
 	});
 
+	it('sets, changes and clears SQL SECURITY on routines, packages and triggers (Firebird 4+)', async (ctx) => {
+		if (browser || major < 4) ctx.skip();
+		type Security = 'definer' | 'invoker' | undefined;
+		const items = firebirdTable('sec_items', { id: integer('id').primaryKey(), qty: integer('qty') });
+		const schema = (security: Security) => {
+			const o = security ? { sqlSecurity: security } : {};
+			return {
+				items,
+				proc: firebirdProcedure('sec_proc', { output: { n: 'integer' }, ...o, body: 'begin n = 1; suspend; end' }),
+				fn: firebirdFunction('sec_fn', { input: { x: 'integer' }, returns: 'integer', deterministic: true, ...o, body: 'begin return x; end' }),
+				pkg: firebirdPackage('sec_pkg', {
+					...o,
+					header: 'begin\n  function one returns integer;\nend',
+					body: 'begin\n  function one returns integer as begin return 1; end\nend',
+				}),
+				trigger: firebirdTrigger('sec_items_bi', { table: items, timing: 'before', events: 'insert', ...o, body: 'begin new.qty = coalesce(new.qty, 0); end' }),
+			};
+		};
+		const before = await introspect(query);
+		const merge = (e: FirebirdSnapshot): FirebirdSnapshot => ({
+			...before.snapshot,
+			tables: { ...before.snapshot.tables, ...e.tables },
+			triggers: { ...before.snapshot.triggers, ...e.triggers },
+			procedures: { ...before.snapshot.procedures, ...e.procedures },
+			functions: { ...before.snapshot.functions, ...e.functions },
+			packages: { ...before.snapshot.packages, ...e.packages },
+		});
+		const read = async () => {
+			const { snapshot } = await introspect(query);
+			return [snapshot.procedures!.SEC_PROC, snapshot.functions!.SEC_FN, snapshot.packages!.SEC_PKG, snapshot.triggers!.SEC_ITEMS_BI].map((o) => o?.sqlSecurity);
+		};
+		const step = async (security: Security) => {
+			const next = merge(fromSchema(schema(security)));
+			const { statements } = diffSnapshots((await introspect(query)).snapshot, next);
+			await apply(statements);
+			expect(await read()).toEqual([security, security, security, security]);
+			expect(diffSnapshots((await introspect(query)).snapshot, next).statements).toEqual([]);
+			return statements;
+		};
+
+		const created = await step('definer');
+		expect(created.filter((x) => x.includes('\nSQL SECURITY DEFINER\nAS\n')).map((x) => x.split('\n')[0]).sort()).toEqual([
+			'CREATE FUNCTION "SEC_FN" ("X" INTEGER)',
+			'CREATE PACKAGE "SEC_PKG"',
+			'CREATE PROCEDURE "SEC_PROC"',
+			'CREATE TRIGGER "SEC_ITEMS_BI" FOR "SEC_ITEMS"',
+		]);
+		const db = drizzle(attachment);
+		expect((await db.execute(sql`select ${callFunction(firebirdPackage('sec_pkg', { header: '' }).function('one'))} as d from rdb$database`)).rows).toEqual([{ D: 1 }]);
+		await step('invoker');
+		// cleared: CREATE OR ALTER resets routines and packages, a trigger needs DROP SQL SECURITY
+		const cleared = await step(undefined);
+		expect(cleared).toContain('ALTER TRIGGER "SEC_ITEMS_BI" DROP SQL SECURITY;');
+		await step('definer');
+
+		// pulled back
+		const { source } = generateSchemaSource((await introspect(query)).snapshot);
+		expect(source.match(/sqlSecurity: 'definer'/g)?.length).toBeGreaterThanOrEqual(4);
+		const pulled = fromSchema(await load(source));
+		const now = (await introspect(query)).snapshot;
+		expect([pulled.procedures!.SEC_PROC, pulled.functions!.SEC_FN, pulled.packages!.SEC_PKG, pulled.triggers!.SEC_ITEMS_BI]).toEqual([
+			now.procedures!.SEC_PROC,
+			now.functions!.SEC_FN,
+			now.packages!.SEC_PKG,
+			now.triggers!.SEC_ITEMS_BI,
+		]);
+
+		await apply(diffSnapshots(now, before.snapshot).statements);
+		expect((await introspect(query)).snapshot.tables.SEC_ITEMS).toBeUndefined();
+	});
+
+	it('rejects an unknown sqlSecurity', () => {
+		expect(() => fromSchema({ p: firebirdProcedure('p', { sqlSecurity: 'owner' as never, body: 'begin end' }) })).toThrow(/sqlSecurity must be 'definer' or 'invoker'/);
+	});
+
 	it('renames columns used by keys, foreign keys, checks and computed columns', async (ctx) => {
 		if (browser) ctx.skip();
 		const tables = (names: { id: string; code: string; k: string; parentId: string }) => {

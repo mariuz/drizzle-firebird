@@ -67,14 +67,17 @@ function stubBody(r: Routine): string {
 	return r.snap.output.length ? 'BEGIN\n  SUSPEND;\nEND' : 'BEGIN\nEND';
 }
 
+/** `SQL SECURITY` on its own line, or nothing. `CREATE OR ALTER` without it resets routines and packages to the default (not triggers). */
+const security = (o: { sqlSecurity?: 'definer' | 'invoker' }) => (o.sqlSecurity ? `\nSQL SECURITY ${o.sqlSecurity.toUpperCase()}` : '');
+
 function routineDDL(r: Routine, verb: 'CREATE' | 'CREATE OR ALTER', body = r.snap.body): string {
-	return `${verb} ${r.kind} ${qt(r.snap)}${signature(r)}\nAS\n${body};`;
+	return `${verb} ${r.kind} ${qt(r.snap)}${signature(r)}${security(r.snap)}\nAS\n${body};`;
 }
 
 export function triggerDDL(t: FirebirdTriggerSnapshot, verb: 'CREATE' | 'CREATE OR ALTER' = 'CREATE'): string {
 	const on = qt({ name: t.table, schema: t.schema });
 	const events = t.events.map((e) => e.toUpperCase()).join(' OR ');
-	return `${verb} TRIGGER ${qt(t)} FOR ${on}\n${t.active ? 'ACTIVE' : 'INACTIVE'} ${t.timing.toUpperCase()} ${events} POSITION ${t.position}\nAS\n${t.body};`;
+	return `${verb} TRIGGER ${qt(t)} FOR ${on}\n${t.active ? 'ACTIVE' : 'INACTIVE'} ${t.timing.toUpperCase()} ${events} POSITION ${t.position}${security(t)}\nAS\n${t.body};`;
 }
 
 function routines(snapshot: FirebirdSnapshot): Map<string, Routine> {
@@ -120,7 +123,7 @@ export function droppedRoutines(prev: FirebirdSnapshot, next: FirebirdSnapshot):
 	];
 }
 
-const packageDDL = (p: FirebirdPackageSnapshot, verb: 'CREATE' | 'ALTER') => `${verb} PACKAGE ${qt(p)}\nAS\n${p.header};`;
+const packageDDL = (p: FirebirdPackageSnapshot, verb: 'CREATE' | 'ALTER') => `${verb} PACKAGE ${qt(p)}${security(p)}\nAS\n${p.header};`;
 const packageBodyDDL = (p: FirebirdPackageSnapshot, verb: 'CREATE' | 'RECREATE') => `${verb} PACKAGE BODY ${qt(p)}\nAS\n${p.body};`;
 
 export function diffPsql(prev: FirebirdSnapshot, next: FirebirdSnapshot, context: FirebirdPsqlContext, warnings: string[]): FirebirdPsqlDiff {
@@ -174,7 +177,7 @@ export function diffPsql(prev: FirebirdSnapshot, next: FirebirdSnapshot, context
 			if (p.body !== undefined) packageBodies.push(packageBodyDDL(p, 'CREATE'));
 			continue;
 		}
-		const headerChanged = old.header !== p.header;
+		const headerChanged = old.header !== p.header || old.sqlSecurity !== p.sqlSecurity;
 		// ALTER PACKAGE leaves the body to be created again: drop it first when it uses what changes
 		const freed = old.body !== undefined && (usesChanged(old.body, old.name) || p.body === undefined);
 		if (freed) result.freeRoutines.push(`DROP PACKAGE BODY ${qt(old)};`);
@@ -219,6 +222,8 @@ export function diffPsql(prev: FirebirdSnapshot, next: FirebirdSnapshot, context
 			if (now) result.createTriggers.push(triggerDDL(now));
 		} else if (!same(t, now)) {
 			result.createTriggers.push(triggerDDL(now, 'CREATE OR ALTER'));
+			// CREATE OR ALTER keeps a trigger's SQL SECURITY when it has none
+			if (t.sqlSecurity && !now.sqlSecurity) result.createTriggers.push(`ALTER TRIGGER ${qt(now)} DROP SQL SECURITY;`);
 		}
 	}
 	for (const [key, t] of Object.entries(nextTriggers)) if (!(key in prevTriggers)) result.createTriggers.push(triggerDDL(t));

@@ -160,6 +160,8 @@ export interface FirebirdTriggerSnapshot {
 	events: FirebirdTriggerEvent[];
 	position: number;
 	active: boolean;
+	/** SQL SECURITY (Firebird 4+); absent for the database's default. */
+	sqlSecurity?: 'definer' | 'invoker';
 	/** The PSQL after `AS`. */
 	body: string;
 }
@@ -177,6 +179,7 @@ export interface FirebirdProcedureSnapshot {
 	schema?: string;
 	input: FirebirdParameterSnapshot[];
 	output: FirebirdParameterSnapshot[];
+	sqlSecurity?: 'definer' | 'invoker';
 	/** The PSQL after `AS`. */
 	body: string;
 }
@@ -187,6 +190,7 @@ export interface FirebirdFunctionSnapshot {
 	input: FirebirdParameterSnapshot[];
 	returns: string;
 	deterministic?: boolean;
+	sqlSecurity?: 'definer' | 'invoker';
 	/** The PSQL after `AS`. */
 	body: string;
 }
@@ -196,6 +200,7 @@ export interface FirebirdPackageSnapshot {
 	schema?: string;
 	/** The header, the PSQL after `AS` (`begin … end`). */
 	header: string;
+	sqlSecurity?: 'definer' | 'invoker';
 	/** The body, the PSQL after `AS`; absent for a package without one. */
 	body?: string;
 }
@@ -474,7 +479,20 @@ export function fromSchema(modules: Record<string, unknown> | Array<Record<strin
 		addSchema(schema);
 		const name = stored(value.name);
 		const where = `${kind} ${schema ? `${schema}.` : ''}${name}`;
-		return { name, schema, where, input: parameters(value.config.input, where), body: body(value.config.body) };
+		return {
+			name,
+			schema,
+			where,
+			input: parameters(value.config.input, where),
+			security: sqlSecurity(value.config.sqlSecurity, where),
+			body: body(value.config.body),
+		};
+	};
+	/** `{ sqlSecurity }`, or nothing for the default. */
+	const sqlSecurity = (value: unknown, where: string): { sqlSecurity?: 'definer' | 'invoker' } => {
+		if (value === undefined) return {};
+		if (value !== 'definer' && value !== 'invoker') throw new Error(`drizzle-firebird kit: ${where}: sqlSecurity must be 'definer' or 'invoker'`);
+		return { sqlSecurity: value };
 	};
 	const addSchema = (schema: string | undefined) => {
 		if (schema && !snapshot.schemas.includes(schema)) snapshot.schemas.push(schema);
@@ -507,6 +525,7 @@ export function fromSchema(modules: Record<string, unknown> | Array<Record<strin
 					name,
 					...(schema ? { schema } : {}),
 					header: body(value.config.header),
+					...sqlSecurity(value.config.sqlSecurity, where),
 					...(value.config.body !== undefined ? { body: body(value.config.body) } : {}),
 				};
 				if (snapshot.packages![tableKey(pkg)]) throw new Error(`drizzle-firebird kit: ${where} is defined twice`);
@@ -522,6 +541,7 @@ export function fromSchema(modules: Record<string, unknown> | Array<Record<strin
 					...(r.schema ? { schema: r.schema } : {}),
 					input: r.input,
 					output: parameters(value.config.output, where),
+					...r.security,
 					body: r.body,
 				};
 				if (snapshot.procedures![tableKey(procedure)]) throw new Error(`drizzle-firebird kit: ${where} is defined twice`);
@@ -536,6 +556,7 @@ export function fromSchema(modules: Record<string, unknown> | Array<Record<strin
 					input: r.input,
 					returns: canonicalType(value.config.returns, `${where} returns`),
 					...(value.config.deterministic ? { deterministic: true } : {}),
+					...r.security,
 					body: r.body,
 				};
 				if (snapshot.functions![tableKey(fn)]) throw new Error(`drizzle-firebird kit: ${where} is defined twice`);
@@ -685,7 +706,7 @@ export function fromSchema(modules: Record<string, unknown> | Array<Record<strin
 		}
 	}
 	for (const trigger of triggers) {
-		const { table, timing, events, position, active, body: text } = trigger.config;
+		const { table, timing, events, position, active, sqlSecurity: security, body: text } = trigger.config;
 		if (!is(table, PgTable)) throw new Error(`drizzle-firebird kit: trigger ${trigger.name}: table must be a table from firebirdTable()`);
 		const config = getTableConfig(table);
 		const schema = storedSchema(config.schema);
@@ -702,6 +723,7 @@ export function fromSchema(modules: Record<string, unknown> | Array<Record<strin
 			events: list,
 			position: position ?? 0,
 			active: active ?? true,
+			...sqlSecurity(security, where),
 			body: body(text),
 		};
 		if (snapshot.triggers![tableKey(snap)]) throw new Error(`drizzle-firebird kit: ${where} is defined twice`);

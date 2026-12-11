@@ -18,6 +18,13 @@ export interface FirebirdKitConfig extends FirebirdObjectFilter {
 	casing?: Casing;
 	/** As in migrate(). Default `__drizzle_migrations`. */
 	migrationsTable?: string;
+	/**
+	 * push: ask before running any statement. Default `true`; with `false`,
+	 * push asks only when a statement drops a table, column or sequence.
+	 */
+	strict?: boolean;
+	/** push: print the statements before running them. Default `true`; with `false`, only their count. */
+	verbose?: boolean;
 }
 
 /** Type-checks a `drizzle-firebird.config.ts`. */

@@ -119,8 +119,25 @@ export interface FirebirdSnapshot {
 
 export const EMPTY_SNAPSHOT_ID = '00000000-0000-0000-0000-000000000000';
 
+/** The snapshot format this drizzle-firebird writes. */
+export const SNAPSHOT_VERSION = '1';
+
+/**
+ * A snapshot as read from a migrations folder, in the current shape: fields
+ * added since it was written get their empty values. A snapshot from a newer
+ * drizzle-firebird is refused rather than misread.
+ */
+export function normalizeSnapshot(raw: unknown, where = 'snapshot'): FirebirdSnapshot {
+	const s = raw as Partial<FirebirdSnapshot> | null;
+	if (!s || typeof s !== 'object' || s.dialect !== 'firebird') throw new Error(`drizzle-firebird kit: ${where} is not a drizzle-firebird snapshot`);
+	if (Number(s.version) > Number(SNAPSHOT_VERSION)) {
+		throw new Error(`drizzle-firebird kit: ${where} has format ${s.version}, newer than this drizzle-firebird reads (${SNAPSHOT_VERSION}): upgrade drizzle-firebird`);
+	}
+	return { ...s, version: SNAPSHOT_VERSION, schemas: s.schemas ?? [], tables: s.tables ?? {}, sequences: s.sequences ?? {}, views: s.views ?? {} } as FirebirdSnapshot;
+}
+
 export function emptySnapshot(): FirebirdSnapshot {
-	return { version: '1', dialect: 'firebird', id: EMPTY_SNAPSHOT_ID, prevId: '', schemas: [], tables: {}, sequences: {}, views: {} };
+	return { version: SNAPSHOT_VERSION, dialect: 'firebird', id: EMPTY_SNAPSHOT_ID, prevId: '', schemas: [], tables: {}, sequences: {}, views: {} };
 }
 
 export function tableKey(table: { name: string; schema?: string }): string {

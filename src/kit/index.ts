@@ -8,6 +8,7 @@
  *   check     migrations folder consistent, and nothing left to generate
  *   export    the whole schema as SQL
  *   drop      remove the latest migration
+ *   up        rewrite older snapshots in the current format
  */
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -17,17 +18,18 @@ import { drizzle } from '../driver.js';
 import { migrate as migrateFolder } from '../migrator.js';
 import { generateSchemaSource } from './codegen.js';
 import { importModules, schemaFiles, type FirebirdKitConfig } from './config.js';
-import { diffSnapshots, renameCandidates, type FirebirdColumnRename } from './diff.js';
+import { diffSnapshots, losesData, renameCandidates, type FirebirdColumnRename } from './diff.js';
 import { filterSnapshot, hasFilter } from './filter.js';
 import { journalPath, readJournal, readLatestSnapshot, snapshotPath, writeMigration } from './files.js';
 import { introspect } from './introspect.js';
-import { EMPTY_SNAPSHOT_ID, emptySnapshot, fromSchema, type FirebirdSnapshot } from './snapshot.js';
+import { EMPTY_SNAPSHOT_ID, emptySnapshot, fromSchema, normalizeSnapshot, SNAPSHOT_VERSION, type FirebirdSnapshot } from './snapshot.js';
 
 export { defineConfig, loadConfig, type FirebirdKitConfig } from './config.js';
 export { generateSchemaSource, type FirebirdCodegenOptions } from './codegen.js';
 export {
 	columnDefinition,
 	diffSnapshots,
+	losesData,
 	renameCandidates,
 	type FirebirdColumnRename,
 	type FirebirdDiff,
@@ -209,7 +211,11 @@ export interface PushResult {
  */
 export async function push(
 	config: FirebirdKitConfig,
-	options: { base?: string; confirm?: (statements: string[], warnings: string[]) => boolean | Promise<boolean> } & FirebirdDiffRequest = {},
+	options: {
+		base?: string;
+		/** `dataLoss`: the statements that drop a table, column or sequence. */
+		confirm?: (statements: string[], warnings: string[], info: { dataLoss: string[] }) => boolean | Promise<boolean>;
+	} & FirebirdDiffRequest = {},
 ): Promise<PushResult> {
 	// objects the filters leave out are neither created nor dropped
 	const next = filterSnapshot(await schemaSnapshot(config, options.base ?? process.cwd()), config);
@@ -226,7 +232,8 @@ export async function push(
 		if (dropped.length && !hasFilter(config)) {
 			all.push(`push drops ${dropped.join(', ')}: the schema does not define them. To leave them alone, exclude them with tablesFilter (or schemaFilter) in the config.`);
 		}
-		if (!statements.length || (options.confirm && !(await options.confirm(statements, all)))) {
+		const dataLoss = statements.filter(losesData);
+		if (!statements.length || (options.confirm && !(await options.confirm(statements, all, { dataLoss })))) {
 			return { statements, warnings: all, applied: false };
 		}
 		for (const statement of statements) await db.queryAsync(statement);
@@ -261,6 +268,9 @@ export async function check(config: FirebirdKitConfig, options: { base?: string 
 		}
 		const snapshot = JSON.parse(readFileSync(snapshotFile, 'utf8')) as FirebirdSnapshot;
 		if (snapshot.dialect !== 'firebird') problems.push(`${entry.tag}: snapshot is not a drizzle-firebird snapshot`);
+		else if (Number(snapshot.version) > Number(SNAPSHOT_VERSION)) {
+			problems.push(`${entry.tag}: snapshot format ${snapshot.version} is newer than this drizzle-firebird reads (${SNAPSHOT_VERSION})`);
+		}
 		if (snapshot.prevId !== prevId) {
 			problems.push(`${entry.tag}: snapshot follows ${snapshot.prevId}, not the previous migration's ${prevId} (migrations generated in parallel branches?)`);
 		}
@@ -303,4 +313,33 @@ export function drop(config: FirebirdKitConfig, options: { base?: string } = {})
 	writeFileSync(journalPath(out), `${JSON.stringify(journal, null, 2)}\n`);
 	for (const f of files) unlinkSync(f);
 	return { tag: last.tag, files };
+}
+
+export interface UpResult {
+	/** Snapshot files rewritten. */
+	upgraded: string[];
+}
+
+/**
+ * Rewrite the migrations folder's snapshots in the current format, so tools
+ * that read them (and diffs in code review) see one shape. Snapshots already
+ * current are left untouched; the SQL files never change.
+ */
+export function up(config: FirebirdKitConfig, options: { base?: string } = {}): UpResult {
+	const out = outDir(config, options.base ?? process.cwd());
+	const upgraded: string[] = [];
+	for (const entry of readJournal(out).entries) {
+		const file = snapshotPath(out, entry.idx);
+		if (!existsSync(file)) continue;
+		const text = readFileSync(file, 'utf8');
+		const raw = JSON.parse(text) as Record<string, unknown>;
+		const current = normalizeSnapshot(raw, file);
+		// keep the key order of the file, with the new keys after it
+		const updated = `${JSON.stringify({ ...raw, ...current }, null, 2)}\n`;
+		if (updated !== text) {
+			writeFileSync(file, updated);
+			upgraded.push(file);
+		}
+	}
+	return { upgraded };
 }

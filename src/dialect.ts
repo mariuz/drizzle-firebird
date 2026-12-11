@@ -8,6 +8,7 @@ const orderSelectedFields = (drizzleUtils as any).orderSelectedFields as (fields
 import { PgColumn, PgDialect, getTableConfig, type PgDialectConfig, type PgTable } from 'drizzle-orm/pg-core';
 import { getTableName } from 'drizzle-orm/table';
 import { EXCLUDED_ALIAS, type FirebirdUpsertConfig } from './insert.js';
+import { rewriteOperators } from './operators.js';
 import type { PgInsertConfig, PgSelectConfig, PgUpdateConfig } from 'drizzle-orm/pg-core';
 
 /**
@@ -172,7 +173,8 @@ export class FirebirdDialect extends PgDialect {
 			if (lockingClause.config.skipLocked) parts.push(sql` skip locked`);
 		}
 
-		const query = sql.join(parts);
+		// nested selects (subqueries, CTEs, views) are built here: their operators are rewritten here too
+		const query = rewriteOperators(sql.join(parts));
 		return setOperators.length > 0 ? this.buildSetOperations(query, setOperators) : query;
 	}
 
@@ -338,7 +340,7 @@ export class FirebirdDialect extends PgDialect {
 					const template = templates.find((t) => sameColumns(t.shape, row.shape));
 					if (template) return { sql: template.query.sql, params };
 				}
-				const query = super.sqlToQuery(s, invokeSource);
+				const query = super.sqlToQuery(rewriteOperators(s), invokeSource);
 				if (row && params && query.params.length === params.length) templates.push({ shape: row.shape, query });
 				return query;
 			});
@@ -348,6 +350,7 @@ export class FirebirdDialect extends PgDialect {
 				statements,
 			};
 		}
-		return super.sqlToQuery(sqlObj, invokeSource);
+		// drizzle-orm's PostgreSQL operators (ilike, …) in Firebird SQL
+		return super.sqlToQuery(rewriteOperators(sqlObj), invokeSource);
 	}
 }

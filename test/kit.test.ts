@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import * as Firebird from 'node-firebird';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { sql } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import {
 	bigint,
 	blob,
@@ -30,6 +30,10 @@ import {
 	uniqueIndex,
 	uuid,
 	varchar,
+	drizzle,
+	firebirdSequence,
+	firebirdView,
+	nextValue,
 } from '../src/index.js';
 import { generateSchemaSource } from '../src/kit/codegen.js';
 import { diffSnapshots } from '../src/kit/diff.js';
@@ -71,7 +75,13 @@ async function apply(statements: string[]) {
 }
 
 /** Snapshots without the ids, for comparison. */
-const structure = (s: FirebirdSnapshot) => ({ schemas: [...s.schemas].sort(), tables: s.tables });
+const structure = (s: FirebirdSnapshot) => ({
+	schemas: [...s.schemas].sort(),
+	tables: s.tables,
+	sequences: s.sequences ?? {},
+	// the columns introspection reports are for pull, not compared
+	views: Object.fromEntries(Object.entries(s.views ?? {}).map(([k, { columns: _, ...v }]) => [k, v])),
+});
 
 function v1() {
 	const authors = firebirdTable('authors', {
@@ -115,7 +125,23 @@ function v1() {
 		foreignKey({ columns: [t.bookId], foreignColumns: [books.id] }).onDelete('cascade'),
 		unique('book_tags_tag_uq').on(t.tag),
 	]);
-	return { authors, books, tags };
+	const bookIds = firebirdSequence('book_ids', { startWith: 1000, increment: 10 });
+	const { authorNames, bookCounts, prolific } = views(authors, authors.bio);
+	return { authors, books, tags, bookIds, authorNames, bookCounts, prolific };
+}
+
+/** Views over authors (and over each other); `bio` is the column the alter test renames. */
+function views(authors: any, bio: any) {
+	const authorNames = firebirdView('author_names').as((qb) =>
+		qb.select({ id: authors.id, name: authors.name, bio }).from(authors).where(eq(authors.active, true)),
+	);
+	const bookCounts = firebirdView('book_counts', { authorId: integer('author_id'), books: integer('books') }).as(
+		sql`select author_id, count(*) as books from books group by author_id`,
+	);
+	const prolific = firebirdView('prolific_authors').as((qb) =>
+		qb.select({ id: authorNames.id, name: authorNames.name }).from(authorNames).where(sql`${authorNames.id} > 0`),
+	);
+	return { authorNames, bookCounts, prolific };
 }
 
 describe('kit: snapshot from a schema', () => {
@@ -166,6 +192,16 @@ describe('kit: generate, apply, introspect', () => {
 		expect(structure(snapshot)).toEqual(structure(next));
 		// nothing left to do
 		expect(diffSnapshots(snapshot, next).statements).toEqual([]);
+
+		// the views and the sequence at run time
+		const { authors, authorNames, prolific, bookIds } = v1();
+		const db = drizzle(attachment);
+		await db.insert(authors).values([{ name: 'ann', active: true }, { name: 'bob', active: false }]);
+		expect(await db.select().from(authorNames)).toEqual([{ id: 1, name: 'ann', bio: null }]);
+		expect(await db.select({ name: prolific.name }).from(prolific)).toEqual([{ name: 'ann' }]);
+		const first = (await db.execute(sql`select ${nextValue(bookIds)} as v from rdb$database`)).rows[0] as { V: number };
+		expect(first.V).toBe(major >= 4 ? 1000 : 1010); // Firebird 3 starts after START WITH
+		await db.delete(authors);
 	});
 
 	it('pulls the database into a schema module that reads back the same', async (ctx) => {
@@ -206,9 +242,14 @@ describe('kit: generate, apply, introspect', () => {
 		]);
 		await attachment.queryAsync(`insert into authors (name, email, bio) values ('ann', 'ann@example.com', 'kept across the rename')`);
 		const prev = await introspect(query);
-		const next = fromSchema({ authors: authors2, books });
+		const bookIds = firebirdSequence('book_ids', { startWith: 1000, increment: 20 }); // other increment
+		const next = fromSchema({ authors: authors2, books, bookIds, ...views(authors2, authors2.biography) });
 		const { statements, warnings } = diffSnapshots(prev.snapshot, next, { renames: [{ table: 'AUTHORS', from: 'BIO', to: 'BIOGRAPHY' }] });
 		expect(warnings.join('\n')).toMatch(/Drops tables BOOK_TAGS/);
+		// views on AUTHORS are rebuilt around the rename, readers first; BOOK_COUNTS is left alone
+		expect(statements.filter((x) => x.startsWith('DROP VIEW'))).toEqual(['DROP VIEW "PROLIFIC_AUTHORS";', 'DROP VIEW "AUTHOR_NAMES";']);
+		expect(statements.filter((x) => x.startsWith('CREATE VIEW')).map((x) => x.split(' ')[2])).toEqual(['"AUTHOR_NAMES"', '"PROLIFIC_AUTHORS"']);
+		expect(statements).toContain('ALTER SEQUENCE "BOOK_IDS" INCREMENT BY 20;');
 		expect(warnings.join('\n')).not.toMatch(/drop \+ add/);
 		expect(statements).toContain('ALTER TABLE "AUTHORS" ALTER COLUMN "BIO" TO "BIOGRAPHY";');
 		expect(statements).toContain('ALTER TABLE "AUTHORS" ALTER COLUMN "NAME_UPPER" TYPE VARCHAR(80) COMPUTED BY (upper(trim("NAME")));');
@@ -297,16 +338,25 @@ describe('kit: generate, apply, introspect', () => {
 			big: int128('big'),
 			at: timestamp('at', { withTimezone: true }),
 		}, (t) => [index('orders_customer_idx').on(t.customerId)]);
+		const orderIds = sales.sequence('order_ids', { increment: 5 });
+		const bigOrders = sales.view('big_orders').as((qb) => qb.select({ id: orders.id, total: orders.total }).from(orders).where(sql`${orders.total} > 100`));
 		const base = await introspect(query);
-		const next = fromSchema({ ...Object.fromEntries(Object.entries(base.snapshot.tables).map(() => [])), sales, customers, orders });
-		// keep the tables from the earlier tests out of this diff
-		const prev = { ...base.snapshot, tables: {} };
+		const next = fromSchema({ sales, customers, orders, orderIds, bigOrders });
+		// keep the objects from the earlier tests out of this diff
+		const prev = { ...base.snapshot, tables: {}, sequences: {}, views: {} };
 		const { statements } = diffSnapshots(prev, next);
 		await apply(statements);
 		const after = await introspect(query);
 		expect(after.snapshot.schemas).toContain('SALES');
 		expect(after.snapshot.tables['SALES.ORDERS']).toEqual(next.tables['SALES.ORDERS']);
 		expect(after.snapshot.tables['SALES.CUSTOMERS']).toEqual(next.tables['SALES.CUSTOMERS']);
+		expect(after.snapshot.sequences!['SALES.ORDER_IDS']).toEqual({ name: 'ORDER_IDS', schema: 'SALES', increment: 5 });
+		expect(after.snapshot.views!['SALES.BIG_ORDERS']).toMatchObject(next.views!['SALES.BIG_ORDERS']!);
+		const db = drizzle(attachment);
+		await db.insert(orders).values({ id: 1, total: '250' });
+		expect(await db.select({ id: bigOrders.id }).from(bigOrders)).toEqual([{ id: 1 }]);
+		const [row] = (await db.execute(sql`select ${nextValue(orderIds)} as v from rdb$database`)).rows as { V: number }[];
+		expect(row!.V).toBe(1);
 	});
 });
 

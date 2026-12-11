@@ -97,7 +97,11 @@ async function main(argv: string[]): Promise<number> {
 		case 'pull': {
 			const result = await pull(config, { base, file: values.out });
 			for (const w of result.warnings) console.warn(`warning: ${w}`);
-			console.log(`Wrote ${rel(result.file)} (${Object.keys(result.snapshot.tables).length} tables)`);
+			const count = (n: number, what: string) => `${n} ${what}${n === 1 ? '' : 's'}`;
+			const { tables, views = {}, sequences = {} } = result.snapshot;
+			console.log(
+				`Wrote ${rel(result.file)} (${count(Object.keys(tables).length, 'table')}, ${count(Object.keys(views).length, 'view')}, ${count(Object.keys(sequences).length, 'sequence')})`,
+			);
 			return 0;
 		}
 		case 'migrate': {

@@ -1,5 +1,15 @@
 import { is } from 'drizzle-orm/entity';
-import { getTableConfig, PgColumn, PgSchema, PgTable, type IndexedColumn } from 'drizzle-orm/pg-core';
+import {
+	getTableConfig,
+	getViewConfig,
+	PgColumn,
+	PgMaterializedView,
+	PgSchema,
+	PgSequence,
+	PgTable,
+	PgView,
+	type IndexedColumn,
+} from 'drizzle-orm/pg-core';
 import { SQL } from 'drizzle-orm/sql';
 import { FirebirdDialect, type FirebirdIdentifierCase } from '../dialect.js';
 import type { Casing } from 'drizzle-orm/utils';
@@ -75,6 +85,24 @@ export interface FirebirdTableSnapshot {
 	checks: Record<string, FirebirdCheckSnapshot>;
 }
 
+export interface FirebirdSequenceSnapshot {
+	name: string;
+	schema?: string;
+	/** START WITH, when not the default. */
+	startWith?: number;
+	/** INCREMENT BY, when not 1. */
+	increment?: number;
+}
+
+export interface FirebirdViewSnapshot {
+	name: string;
+	schema?: string;
+	/** The query, as Firebird keeps it (the text after `AS`). */
+	definition: string;
+	/** The view's columns as the database reports them (introspection only; `pull` types the view with them). */
+	columns?: Record<string, { name: string; type: string }>;
+}
+
 export interface FirebirdSnapshot {
 	version: '1';
 	dialect: 'firebird';
@@ -83,12 +111,16 @@ export interface FirebirdSnapshot {
 	/** Firebird 6 schemas created by migrations (not PUBLIC). */
 	schemas: string[];
 	tables: Record<string, FirebirdTableSnapshot>;
+	/** Absent in snapshots written before drizzle-firebird 0.11. */
+	sequences?: Record<string, FirebirdSequenceSnapshot>;
+	/** Absent in snapshots written before drizzle-firebird 0.11. */
+	views?: Record<string, FirebirdViewSnapshot>;
 }
 
 export const EMPTY_SNAPSHOT_ID = '00000000-0000-0000-0000-000000000000';
 
 export function emptySnapshot(): FirebirdSnapshot {
-	return { version: '1', dialect: 'firebird', id: EMPTY_SNAPSHOT_ID, prevId: '', schemas: [], tables: {} };
+	return { version: '1', dialect: 'firebird', id: EMPTY_SNAPSHOT_ID, prevId: '', schemas: [], tables: {}, sequences: {}, views: {} };
 }
 
 export function tableKey(table: { name: string; schema?: string }): string {
@@ -261,6 +293,11 @@ export function fromSchema(modules: Record<string, unknown> | Array<Record<strin
 	};
 
 	const snapshot = emptySnapshot();
+	const sequences = snapshot.sequences!;
+	const views = snapshot.views!;
+	const addSchema = (schema: string | undefined) => {
+		if (schema && !snapshot.schemas.includes(schema)) snapshot.schemas.push(schema);
+	};
 	const seen = new Set<unknown>();
 	for (const mod of Array.isArray(modules) ? modules : [modules]) {
 		for (const value of Object.values(mod)) {
@@ -269,6 +306,40 @@ export function fromSchema(modules: Record<string, unknown> | Array<Record<strin
 			if (is(value, PgSchema)) {
 				const name = storedSchema(value.schemaName);
 				if (name && !snapshot.schemas.includes(name)) snapshot.schemas.push(name);
+				continue;
+			}
+			if (is(value, PgSequence)) {
+				const name = stored(value.seqName!);
+				const schema = storedSchema(value.schema);
+				addSchema(schema);
+				const where = `${schema ? `${schema}.` : ''}${name}`;
+				const { startWith, increment, minValue, maxValue, cache, cycle } = value.seqOptions ?? {};
+				if (minValue !== undefined || maxValue !== undefined || cache !== undefined || cycle) {
+					throw new Error(`drizzle-firebird kit: sequence ${where}: Firebird sequences have no minValue, maxValue, cache or cycle`);
+				}
+				const sequence: FirebirdSequenceSnapshot = { name, ...(schema ? { schema } : {}) };
+				const start = Number(startWith ?? 1);
+				const step = Number(increment ?? 1);
+				if (start !== 0 && start !== 1) sequence.startWith = start;
+				if (step !== 1) sequence.increment = step;
+				if (sequences[tableKey(sequence)]) throw new Error(`drizzle-firebird kit: sequence ${where} is defined twice`);
+				sequences[tableKey(sequence)] = sequence;
+				continue;
+			}
+			if (is(value, PgMaterializedView)) {
+				throw new Error('drizzle-firebird kit: Firebird has no materialized views; use firebirdView()');
+			}
+			if (is(value, PgView)) {
+				const config = getViewConfig(value);
+				if (config.isExisting) continue;
+				const name = stored(config.name);
+				const schema = storedSchema(config.schema);
+				addSchema(schema);
+				const where = `${schema ? `${schema}.` : ''}${name}`;
+				if (!config.query) throw new Error(`drizzle-firebird kit: view ${where} has no query`);
+				const view: FirebirdViewSnapshot = { name, ...(schema ? { schema } : {}), definition: dialect.sqlToQuery(config.query).sql.trim() };
+				if (views[tableKey(view)]) throw new Error(`drizzle-firebird kit: view ${where} is defined twice`);
+				views[tableKey(view)] = view;
 				continue;
 			}
 			if (!is(value, PgTable)) continue;

@@ -6,7 +6,7 @@ What drizzle-firebird plans next. Items come mostly from the README's [Limitatio
 
 - **0.12.0: packages in the schema and the kit.** `firebirdPackage()` with a header and a body; `generate`, `push`, `pull` and the filters handle them. The first release published by the [Publish to npm](.github/workflows/publish.yml) workflow.
 - **0.12.1: drizzle-orm's `ilike` / `notIlike`** written as `lower(…) like lower(…)`; its array operators refused with a clear error.
-- **Values in select lists** (unreleased) cast to their types, so `select ?`, `name || ?` and `lower(?)` no longer fail with "Data type unknown".
+- **0.12.2: values in select lists** cast to their types, so `select ?`, `name || ?` and `lower(?)` no longer fail with "Data type unknown".
 
 ## Next
 

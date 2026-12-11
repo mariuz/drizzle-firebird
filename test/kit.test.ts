@@ -37,7 +37,8 @@ import {
 } from '../src/index.js';
 import { generateSchemaSource } from '../src/kit/codegen.js';
 import { diffSnapshots } from '../src/kit/diff.js';
-import { check as checkMigrations, generate, push } from '../src/kit/index.js';
+import { check as checkMigrations, drop, exportSql, generate, push } from '../src/kit/index.js';
+import { filterSnapshot, matcher } from '../src/kit/filter.js';
 import { readMigrations } from '../src/migrator.js';
 import { introspect } from '../src/kit/introspect.js';
 import { canonicalType, fromSchema, shortName, type FirebirdSnapshot } from '../src/kit/snapshot.js';
@@ -178,6 +179,38 @@ describe('kit: snapshot from a schema', () => {
 		expect(tables.BOOKS!.indexes.BOOKS_UPPER_TITLE_IDX).toMatchObject({ expression: 'upper("TITLE")', descending: true });
 		expect(tables.BOOKS!.columns.ID).toMatchObject({ identity: 'byDefault', identityStart: 100 });
 		expect(Object.values(tables.BOOK_TAGS!.foreignKeys)[0]).toMatchObject({ columns: ['BOOK_ID'], tableTo: 'BOOKS', columnsTo: ['ID'], onDelete: 'cascade' });
+	});
+});
+
+describe('kit: tablesFilter and schemaFilter', () => {
+	it('matches globs case-insensitively, with ! to exclude', () => {
+		const m = matcher(['users', 'audit_*', '!audit_tmp?']);
+		expect(['USERS', 'AUDIT_LOG', 'audit_tmp1', 'ORDERS'].filter(m)).toEqual(['USERS', 'AUDIT_LOG']);
+		expect(['A', 'LEGACY_X'].filter(matcher('!legacy_*'))).toEqual(['A']);
+		expect(['A', 'B'].filter(matcher(undefined))).toEqual(['A', 'B']);
+	});
+
+	it('keeps the objects selected, and no schema that still holds others', () => {
+		const t = (name: string, schema?: string) => ({ name, ...(schema ? { schema } : {}), columns: {}, uniques: {}, foreignKeys: {}, indexes: {}, checks: {} });
+		const snapshot: FirebirdSnapshot = {
+			version: '1',
+			dialect: 'firebird',
+			id: 'x',
+			prevId: '',
+			schemas: ['SALES', 'OLD', 'EMPTY'],
+			tables: { USERS: t('USERS'), LEGACY: t('LEGACY'), 'SALES.ORDERS': t('ORDERS', 'SALES'), 'OLD.LEGACY_ORDERS': t('LEGACY_ORDERS', 'OLD') },
+			views: { LEGACY_VIEW: { name: 'LEGACY_VIEW', definition: 'select 1 from rdb$database' } },
+			sequences: { SEQ: { name: 'SEQ' } },
+		};
+		const byName = filterSnapshot(snapshot, { tablesFilter: '!legacy*' });
+		expect(Object.keys(byName.tables)).toEqual(['USERS', 'SALES.ORDERS']);
+		expect(byName.views).toEqual({});
+		expect(byName.sequences).toEqual({ SEQ: { name: 'SEQ' } });
+		expect(byName.schemas).toEqual(['SALES', 'EMPTY']);
+		const bySchema = filterSnapshot(snapshot, { schemaFilter: ['sales'] });
+		expect(Object.keys(bySchema.tables)).toEqual(['SALES.ORDERS']);
+		expect(bySchema.schemas).toEqual(['SALES']);
+		expect(filterSnapshot(snapshot, {})).toBe(snapshot);
 	});
 });
 
@@ -392,6 +425,22 @@ describe('kit: generate writes the drizzle-kit layout', () => {
 		const meta = join(dir, 'drizzle', 'meta', '0001_snapshot.json');
 		writeFileSync(meta, readFileSync(meta, 'utf8').replace(/"prevId": "[^"]+"/, '"prevId": "elsewhere"'));
 		expect((await checkMigrations(config, { base: dir })).problems).toEqual([expect.stringMatching(/0001_add_email: snapshot follows elsewhere/)]);
+
+		// export: the whole schema, as a first migration would hold it
+		expect((await exportSql(config, { base: dir })).statements).toEqual([
+			'CREATE TABLE "USERS" (\n\t"ID" INTEGER NOT NULL,\n\t"NAME" VARCHAR(20),\n\t"EMAIL" VARCHAR(60),\n\tCONSTRAINT "USERS_PKEY" PRIMARY KEY ("ID")\n);',
+		]);
+		// drop: removes the latest migration, and generate writes it again
+		writeFileSync(meta, readFileSync(meta, 'utf8').replace('"prevId": "elsewhere"', `"prevId": "${JSON.parse(readFileSync(join(dir, 'drizzle', 'meta', '0000_snapshot.json'), 'utf8')).id}"`));
+		const dropped = drop(config, { base: dir });
+		expect(dropped.tag).toBe('0001_add_email');
+		expect(dropped.files).toHaveLength(2);
+		expect(readMigrations(join(dir, 'drizzle')).map((m) => m.name)).toEqual(['0000_init']);
+		expect((await generate(config, { base: dir })).statements).toEqual(['ALTER TABLE "USERS" ADD "EMAIL" VARCHAR(60);']);
+		expect(await checkMigrations(config, { base: dir })).toEqual({ problems: [], pending: [] });
+		drop(config, { base: dir });
+		drop(config, { base: dir });
+		expect(drop(config, { base: dir })).toEqual({ files: [] });
 	});
 
 	it('generates a rename from --rename / a resolver instead of drop + add', async () => {
@@ -454,6 +503,17 @@ describe('kit: push', () => {
 			const renamed = await push(config, { base: dir, renames: [{ table: 'notes', from: 'body', to: 'text_body' }] });
 			expect(renamed.statements).toEqual(['ALTER TABLE "NOTES" ALTER COLUMN "BODY" TO "TEXT_BODY";']);
 			expect(await db.queryAsync('select text_body from notes')).toEqual([{ TEXT_BODY: 'hello' }]);
+
+			// a table the schema does not know: push would drop it…
+			await db.queryAsync('create table legacy_log (id integer)');
+			const unfiltered = await push(config, { base: dir, confirm: () => false });
+			expect(unfiltered.statements).toEqual(['DROP TABLE "LEGACY_LOG";']);
+			expect(unfiltered.warnings).toContainEqual(expect.stringMatching(/^push drops "LEGACY_LOG".*tablesFilter/));
+			// …unless the filters leave it out
+			for (const filter of [{ tablesFilter: '!legacy_*' }, { tablesFilter: ['notes'] }]) {
+				expect((await push({ ...config, ...filter }, { base: dir })).statements).toEqual([]);
+			}
+			expect(await db.queryAsync('select count(*) as N from legacy_log')).toEqual([{ N: 0 }]);
 		} finally {
 			await db.dropAsync();
 		}

@@ -166,7 +166,7 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 	}
 	const tables = new Map<string, FirebirdTableSnapshot>();
 	const relations = await query(
-		`select trim(r.rdb$relation_name) as NAME${s('r')} from rdb$relations r
+		`select trim(r.rdb$relation_name) as NAME${sec('r')}${s('r')} from rdb$relations r
 		 where coalesce(r.rdb$system_flag, 0) = 0 and r.rdb$view_blr is null and coalesce(r.rdb$relation_type, 0) = 0
 		 order by r.rdb$relation_name`,
 	);
@@ -175,7 +175,7 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 		if (exclude.has(name)) continue;
 		const schema = schemaOf(r);
 		if (schema && !snapshot.schemas.includes(schema)) snapshot.schemas.push(schema);
-		tables.set(k(r, name), { name, schema, columns: {}, uniques: {}, foreignKeys: {}, indexes: {}, checks: {} });
+		tables.set(k(r, name), { name, schema, columns: {}, uniques: {}, foreignKeys: {}, indexes: {}, checks: {}, ...sqlSecurity(r) });
 	}
 	const tableOf = (r: Record<string, unknown>, field = 'RELATION_NAME') => tables.get(k(r, r[field]));
 

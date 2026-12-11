@@ -41,6 +41,7 @@ import {
 	firebirdPackage,
 	callFunction,
 	selectProcedure,
+	sqlSecurity,
 } from '../src/index.js';
 import { generateSchemaSource } from '../src/kit/codegen.js';
 import { diffSnapshots } from '../src/kit/diff.js';
@@ -562,12 +563,12 @@ describe('kit: generate, apply, introspect', () => {
 		expect(after.snapshot.tables.PKG_ITEMS).toBeUndefined();
 	});
 
-	it('sets, changes and clears SQL SECURITY on routines, packages and triggers (Firebird 4+)', async (ctx) => {
+	it('sets, changes and clears SQL SECURITY on tables, routines, packages and triggers (Firebird 4+)', async (ctx) => {
 		if (browser || major < 4) ctx.skip();
 		type Security = 'definer' | 'invoker' | undefined;
-		const items = firebirdTable('sec_items', { id: integer('id').primaryKey(), qty: integer('qty') });
 		const schema = (security: Security) => {
 			const o = security ? { sqlSecurity: security } : {};
+			const items = firebirdTable('sec_items', { id: integer('id').primaryKey(), qty: integer('qty') }, () => (security ? [sqlSecurity(security)] : []));
 			return {
 				items,
 				proc: firebirdProcedure('sec_proc', { output: { n: 'integer' }, ...o, body: 'begin n = 1; suspend; end' }),
@@ -591,13 +592,15 @@ describe('kit: generate, apply, introspect', () => {
 		});
 		const read = async () => {
 			const { snapshot } = await introspect(query);
-			return [snapshot.procedures!.SEC_PROC, snapshot.functions!.SEC_FN, snapshot.packages!.SEC_PKG, snapshot.triggers!.SEC_ITEMS_BI].map((o) => o?.sqlSecurity);
+			return [snapshot.tables.SEC_ITEMS, snapshot.procedures!.SEC_PROC, snapshot.functions!.SEC_FN, snapshot.packages!.SEC_PKG, snapshot.triggers!.SEC_ITEMS_BI].map(
+				(o) => o?.sqlSecurity,
+			);
 		};
 		const step = async (security: Security) => {
 			const next = merge(fromSchema(schema(security)));
 			const { statements } = diffSnapshots((await introspect(query)).snapshot, next);
 			await apply(statements);
-			expect(await read()).toEqual([security, security, security, security]);
+			expect(await read()).toEqual([security, security, security, security, security]);
 			expect(diffSnapshots((await introspect(query)).snapshot, next).statements).toEqual([]);
 			return statements;
 		};
@@ -609,19 +612,23 @@ describe('kit: generate, apply, introspect', () => {
 			'CREATE PROCEDURE "SEC_PROC"',
 			'CREATE TRIGGER "SEC_ITEMS_BI" FOR "SEC_ITEMS"',
 		]);
+		expect(created.find((x) => x.startsWith('CREATE TABLE "SEC_ITEMS"'))).toMatch(/\n\) SQL SECURITY DEFINER;$/);
 		const db = drizzle(attachment);
 		expect((await db.execute(sql`select ${callFunction(firebirdPackage('sec_pkg', { header: '' }).function('one'))} as d from rdb$database`)).rows).toEqual([{ D: 1 }]);
-		await step('invoker');
+		expect(await step('invoker')).toContain('ALTER TABLE "SEC_ITEMS" ALTER SQL SECURITY INVOKER;');
 		// cleared: CREATE OR ALTER resets routines and packages, a trigger needs DROP SQL SECURITY
 		const cleared = await step(undefined);
 		expect(cleared).toContain('ALTER TRIGGER "SEC_ITEMS_BI" DROP SQL SECURITY;');
+		expect(cleared).toContain('ALTER TABLE "SEC_ITEMS" DROP SQL SECURITY;');
 		await step('definer');
 
 		// pulled back
 		const { source } = generateSchemaSource((await introspect(query)).snapshot);
 		expect(source.match(/sqlSecurity: 'definer'/g)?.length).toBeGreaterThanOrEqual(4);
+		expect(source).toContain("sqlSecurity('definer')");
 		const pulled = fromSchema(await load(source));
 		const now = (await introspect(query)).snapshot;
+		expect(pulled.tables.SEC_ITEMS!.sqlSecurity).toBe('definer');
 		expect([pulled.procedures!.SEC_PROC, pulled.functions!.SEC_FN, pulled.packages!.SEC_PKG, pulled.triggers!.SEC_ITEMS_BI]).toEqual([
 			now.procedures!.SEC_PROC,
 			now.functions!.SEC_FN,
@@ -633,8 +640,10 @@ describe('kit: generate, apply, introspect', () => {
 		expect((await introspect(query)).snapshot.tables.SEC_ITEMS).toBeUndefined();
 	});
 
-	it('rejects an unknown sqlSecurity', () => {
+	it('rejects an unknown sqlSecurity, and two on one table', () => {
 		expect(() => fromSchema({ p: firebirdProcedure('p', { sqlSecurity: 'owner' as never, body: 'begin end' }) })).toThrow(/sqlSecurity must be 'definer' or 'invoker'/);
+		const twice = firebirdTable('t', { id: integer('id') }, () => [sqlSecurity('definer'), sqlSecurity('invoker')]);
+		expect(() => fromSchema({ twice })).toThrow(/more than one sqlSecurity/);
 	});
 
 	it('renames columns used by keys, foreign keys, checks and computed columns', async (ctx) => {

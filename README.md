@@ -147,6 +147,8 @@ Time-zone columns accept any Firebird zone literal on input (`'2026-06-01 12:00 
 
 Constraints and modifiers work as usual: `.primaryKey()`, `.notNull()`, `.default()`, `.$defaultFn()`, `.generatedByDefaultAsIdentity()` (Firebird 3+), `.generatedAlwaysAsIdentity()` (Firebird 4+), `index()`, `unique()`, `foreignKey()`.
 
+A table's `SQL SECURITY` (Firebird 4+), which its computed columns and checks run with, goes with its keys and indexes: `firebirdTable('orders', { … }, () => [sqlSecurity('definer')])`. Only the [CLI](#generating-migrations-the-drizzle-firebird-cli) reads it, and a change becomes `ALTER TABLE … ALTER SQL SECURITY` (or `DROP SQL SECURITY`).
+
 ### Schemas (Firebird 6)
 
 Firebird 6 adds SQL schemas. Declare tables on a `firebirdSchema()` to have them qualified:

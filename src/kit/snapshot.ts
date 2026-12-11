@@ -13,7 +13,7 @@ import {
 import { SQL } from 'drizzle-orm/sql';
 import { FirebirdDialect, type FirebirdIdentifierCase } from '../dialect.js';
 import type { Casing } from 'drizzle-orm/utils';
-import { FirebirdFunction, FirebirdPackage, FirebirdProcedure, FirebirdTrigger, isFirebirdDomain, type FirebirdDomain, type FirebirdParameter } from '../schema.js';
+import { FirebirdFunction, FirebirdPackage, FirebirdProcedure, FirebirdTableSqlSecurity, FirebirdTrigger, isFirebirdDomain, type FirebirdDomain, type FirebirdParameter } from '../schema.js';
 
 /*
  * A snapshot is the database structure drizzle-firebird manages, in
@@ -84,6 +84,8 @@ export interface FirebirdTableSnapshot {
 	foreignKeys: Record<string, FirebirdForeignKeySnapshot>;
 	indexes: Record<string, FirebirdIndexSnapshot>;
 	checks: Record<string, FirebirdCheckSnapshot>;
+	/** SQL SECURITY (Firebird 4+); absent for the database's default. */
+	sqlSecurity?: 'definer' | 'invoker';
 }
 
 export interface FirebirdSequenceSnapshot {
@@ -419,6 +421,16 @@ const ACTIONS: Record<string, FirebirdReferentialAction> = {
  * The snapshot of the tables (and Firebird 6 schemas) exported by schema
  * modules, as `drizzle(…, { identifierCase, casing })` would name them.
  */
+/** The sqlSecurity() entries of a table's extra config, read as getTableConfig() reads the rest. */
+function tableSqlSecurity(table: PgTable): FirebirdTableSqlSecurity[] {
+	const t = table as unknown as Record<symbol, unknown>;
+	const builder = t[Symbol.for('drizzle:ExtraConfigBuilder')] as ((columns: unknown) => unknown) | undefined;
+	if (!builder) return [];
+	const extra = builder(t[Symbol.for('drizzle:ExtraConfigColumns')]);
+	const values = Array.isArray(extra) ? extra.flat(1) : Object.values(extra as object);
+	return values.filter((v): v is FirebirdTableSqlSecurity => is(v, FirebirdTableSqlSecurity));
+}
+
 export function fromSchema(modules: Record<string, unknown> | Array<Record<string, unknown>>, options: FirebirdSchemaOptions = {}): FirebirdSnapshot {
 	const dialect = new FirebirdDialect({ identifierCase: options.identifierCase, casing: options.casing });
 	const casing = (dialect as unknown as { casing: { getColumnCasing(column: PgColumn): string } }).casing;
@@ -605,6 +617,9 @@ export function fromSchema(modules: Record<string, unknown> | Array<Record<strin
 			const table: FirebirdTableSnapshot = { name: tableName, schema, columns: {}, uniques: {}, foreignKeys: {}, indexes: {}, checks: {} };
 			const where = `${schema ? `${schema}.` : ''}${tableName}`;
 			const colName = (column: PgColumn) => stored(casing.getColumnCasing(column));
+			const security = tableSqlSecurity(value);
+			if (security.length > 1) throw new Error(`drizzle-firebird kit: table ${where} has more than one sqlSecurity()`);
+			if (security[0]) Object.assign(table, sqlSecurity(security[0].value, `table ${where}`));
 
 			for (const column of config.columns) {
 				const name = colName(column);

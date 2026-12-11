@@ -53,6 +53,7 @@ export {
 	FirebirdTrigger,
 	nextValue,
 	selectProcedure,
+	sqlSecurity,
 } from './schema.js';
 export type {
 	FirebirdDomain,

@@ -1,5 +1,5 @@
 import { entityKind, is } from 'drizzle-orm/entity';
-import { customType, PgSchema, PgSequence, pgSequence, PgTable, pgView, QueryBuilder, ViewBuilder } from 'drizzle-orm/pg-core';
+import { customType, PgSchema, type PgTableExtraConfigValue, PgSequence, pgSequence, PgTable, pgView, QueryBuilder, ViewBuilder } from 'drizzle-orm/pg-core';
 import { sql, type SQL } from 'drizzle-orm/sql';
 import { FirebirdDialect } from './dialect.js';
 
@@ -78,6 +78,26 @@ export type FirebirdTriggerEvent = 'insert' | 'update' | 'delete';
  * database's default applies (invoker, unless changed).
  */
 export type FirebirdSqlSecurity = 'definer' | 'invoker';
+
+/** A table's SQL SECURITY: see sqlSecurity(). */
+export class FirebirdTableSqlSecurity {
+	static readonly [entityKind]: string = 'FirebirdTableSqlSecurity';
+	constructor(readonly value: FirebirdSqlSecurity) {}
+}
+
+/**
+ * A table's `SQL SECURITY` (Firebird 4+): whose privileges its computed
+ * columns and checks run with. Put it with the table's indexes and keys:
+ *
+ * ```ts
+ * export const orders = firebirdTable('orders', { … }, () => [sqlSecurity('definer')]);
+ * ```
+ *
+ * Only the kit reads it; queries are unchanged.
+ */
+export function sqlSecurity(value: FirebirdSqlSecurity): PgTableExtraConfigValue {
+	return new FirebirdTableSqlSecurity(value) as unknown as PgTableExtraConfigValue;
+}
 
 export interface FirebirdTriggerConfig {
 	/** The table the trigger is on (its schema is the trigger's). */

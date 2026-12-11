@@ -148,7 +148,7 @@ function createTable(table: FirebirdTableSnapshot): string {
 	if (table.primaryKey) lines.push(primaryKey(table.primaryKey));
 	for (const u of Object.values(table.uniques)) lines.push(unique(u));
 	for (const c of Object.values(table.checks)) lines.push(check(c));
-	return `CREATE TABLE ${qt(table)} (\n\t${lines.join(',\n\t')}\n);`;
+	return `CREATE TABLE ${qt(table)} (\n\t${lines.join(',\n\t')}\n)${table.sqlSecurity ? ` SQL SECURITY ${table.sqlSecurity.toUpperCase()}` : ''};`;
 }
 
 /**
@@ -253,6 +253,10 @@ export function diffSnapshots(original: FirebirdSnapshot, next: FirebirdSnapshot
 		const after = next.tables[key]!;
 		const t = qt(after);
 		const retypedKey = (item: { columns: string[] }) => touches(key, item.columns);
+
+		if (before.sqlSecurity !== after.sqlSecurity) {
+			alterColumns.push(`ALTER TABLE ${t} ${after.sqlSecurity ? `ALTER SQL SECURITY ${after.sqlSecurity.toUpperCase()}` : 'DROP SQL SECURITY'};`);
+		}
 
 		const indexes = changes(before.indexes, after.indexes, retypedKey);
 		for (const index of indexes.removed) dropConstraints.push(dropIndex(before, index));

@@ -22,7 +22,7 @@ import { diffSnapshots, losesData, renameCandidates, type FirebirdColumnRename }
 import { filterSnapshot, hasFilter } from './filter.js';
 import { journalPath, readJournal, readLatestSnapshot, snapshotPath, writeMigration } from './files.js';
 import { introspect } from './introspect.js';
-import { EMPTY_SNAPSHOT_ID, emptySnapshot, fromSchema, normalizeSnapshot, SNAPSHOT_VERSION, type FirebirdSnapshot } from './snapshot.js';
+import { EMPTY_SNAPSHOT_ID, emptySnapshot, fromSchema, inlineDomains, normalizeSnapshot, SNAPSHOT_VERSION, type FirebirdSnapshot } from './snapshot.js';
 
 export { defineConfig, loadConfig, type FirebirdKitConfig } from './config.js';
 export { generateSchemaSource, type FirebirdCodegenOptions } from './codegen.js';
@@ -223,7 +223,8 @@ export async function push(
 		const { snapshot: read, major, warnings: readWarnings } = await introspectDatabase(config, db);
 		// triggers, procedures and functions are managed once the schema declares one of the kind:
 		// until then push leaves the ones in the database (made by hand or by --custom migrations) alone
-		const current = { ...read };
+		// the same for domains: without any in the schema, their columns compare by their base types
+		const current = Object.keys(next.domains ?? {}).length ? { ...read } : inlineDomains(read);
 		for (const kind of ['triggers', 'procedures', 'functions'] as const) {
 			if (!Object.keys(next[kind] ?? {}).length) current[kind] = {};
 		}

@@ -1,5 +1,7 @@
 import {
+	domainRef,
 	emptySnapshot,
+	type FirebirdDomainSnapshot,
 	psql,
 	tableKey,
 	triggerEvents,
@@ -203,6 +205,7 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 
 	const fields = await query(
 		`select trim(rf.rdb$relation_name) as RELATION_NAME, trim(rf.rdb$field_name) as NAME, rf.rdb$null_flag as NULL_FLAG,
+		        trim(rf.rdb$field_source) as FIELD_SOURCE${s('rf', 'FIELD_SOURCE_SCHEMA', 'rdb$field_source_schema_name')},
 		        rf.rdb$default_source as DEFAULT_SOURCE, rf.rdb$identity_type as IDENTITY_TYPE,
 		        f.rdb$field_type as FIELD_TYPE, f.rdb$field_sub_type as FIELD_SUB_TYPE, f.rdb$field_length as FIELD_LENGTH,
 		        f.rdb$field_precision as FIELD_PRECISION, f.rdb$field_scale as FIELD_SCALE, f.rdb$character_length as CHARLEN,
@@ -224,20 +227,23 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 		}
 		if (!table) continue;
 		const name = str(f.NAME)!;
-		const type = fieldType(f, (id) => charsets.get(id), defaultCharset);
+		const source = str(f.FIELD_SOURCE) ?? '';
+		// a column of a domain: its type is the domain, and only its own NOT NULL and default count
+		const domain = !source.startsWith('RDB$') ? { name: source, schema: schemaOf(f, 'FIELD_SOURCE_SCHEMA') } : undefined;
+		const type = domain ? domainRef(domain) : fieldType(f, (id) => charsets.get(id), defaultCharset);
 		const computed = str(f.COMPUTED_SOURCE);
 		if (computed) {
 			table.columns[name] = { name, type, notNull: false, generated: unwrap(computed) };
 			continue;
 		}
 		const identity = num(f.IDENTITY_TYPE);
-		const def = defaultSource(str(f.DEFAULT_SOURCE) ?? str(f.DOMAIN_DEFAULT_SOURCE));
+		const def = defaultSource(str(f.DEFAULT_SOURCE) ?? (domain ? undefined : str(f.DOMAIN_DEFAULT_SOURCE)));
 		const start = num(f.IDENTITY_START);
 		const increment = num(f.IDENTITY_INCREMENT);
 		table.columns[name] = {
 			name,
 			type,
-			notNull: num(f.NULL_FLAG) === 1 || num(f.DOMAIN_NULL_FLAG) === 1,
+			notNull: num(f.NULL_FLAG) === 1 || (!domain && num(f.DOMAIN_NULL_FLAG) === 1),
 			...(identity === undefined && def !== undefined ? { default: def } : {}),
 			...(identity === 0 ? { identity: 'always' as const } : identity === 1 ? { identity: 'byDefault' as const } : {}),
 			...(identity !== undefined && start !== undefined && start !== 0 && start !== 1 ? { identityStart: start } : {}),
@@ -334,6 +340,33 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 			descending: num(i.INDEX_TYPE) === 1,
 			...(where ? { where } : {}),
 		};
+	}
+
+	/* ---- domains ---- */
+	for (const r of await query(
+		`select trim(f.rdb$field_name) as NAME, f.rdb$field_type as FIELD_TYPE, f.rdb$field_sub_type as FIELD_SUB_TYPE,
+		        f.rdb$field_length as FIELD_LENGTH, f.rdb$field_precision as FIELD_PRECISION, f.rdb$field_scale as FIELD_SCALE,
+		        f.rdb$character_length as CHARLEN, f.rdb$character_set_id as CHARACTER_SET_ID, f.rdb$null_flag as NULL_FLAG,
+		        f.rdb$default_source as DEFAULT_SOURCE, f.rdb$validation_source as VALIDATION_SOURCE${s('f')}
+		 from rdb$fields f
+		 where coalesce(f.rdb$system_flag, 0) = 0 and f.rdb$field_name not starting with 'RDB$'
+		 order by f.rdb$field_name`,
+	)) {
+		const name = str(r.NAME)!;
+		if (exclude.has(name)) continue;
+		const schema = schemaOf(r);
+		if (schema && !snapshot.schemas.includes(schema)) snapshot.schemas.push(schema);
+		const def = defaultSource(str(r.DEFAULT_SOURCE));
+		const check = str(r.VALIDATION_SOURCE);
+		const domain: FirebirdDomainSnapshot = {
+			name,
+			...(schema ? { schema } : {}),
+			type: fieldType(r, (id) => charsets.get(id), defaultCharset),
+			...(num(r.NULL_FLAG) === 1 ? { notNull: true } : {}),
+			...(def !== undefined ? { default: def } : {}),
+			...(check ? { check: checkSource(check) } : {}),
+		};
+		snapshot.domains![tableKey(domain)] = domain;
 	}
 
 	/* ---- triggers ---- */

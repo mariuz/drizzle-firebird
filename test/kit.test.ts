@@ -35,6 +35,7 @@ import {
 	firebirdView,
 	nextValue,
 	firebirdTrigger,
+	firebirdDomain,
 	firebirdProcedure,
 	firebirdFunction,
 	callFunction,
@@ -84,6 +85,9 @@ async function apply(statements: string[]) {
 	}
 }
 
+/** The database's schemas without its objects: what a test's own objects are created from. */
+const none = (s: FirebirdSnapshot): FirebirdSnapshot => ({ ...s, tables: {}, sequences: {}, views: {}, triggers: {}, procedures: {}, functions: {}, domains: {} });
+
 /** Snapshots without the ids, for comparison. */
 const structure = (s: FirebirdSnapshot) => ({
 	schemas: [...s.schemas].sort(),
@@ -94,6 +98,7 @@ const structure = (s: FirebirdSnapshot) => ({
 	triggers: s.triggers ?? {},
 	procedures: s.procedures ?? {},
 	functions: s.functions ?? {},
+	domains: s.domains ?? {},
 });
 
 function v1() {
@@ -112,6 +117,8 @@ function v1() {
 		index('authors_lower_email_idx').on(sql`lower(${t.email})`),
 		check('authors_score_chk', sql`${t.score} >= 0`),
 	]);
+	const stars = firebirdDomain<string>('stars', { type: 'numeric(3, 1)', notNull: true, default: 5, check: sql`value between 0 and 10` });
+	const tagText = firebirdDomain<string>('tag_text', { type: 'varchar(30)' });
 	const books = firebirdTable('books', {
 		id: integer('id').primaryKey().generatedByDefaultAsIdentity({ startWith: 100 }),
 		authorId: integer('author_id').notNull().references(() => authors.id, { onDelete: 'cascade' }),
@@ -125,6 +132,7 @@ function v1() {
 		code: char('code', { length: 4 }),
 		cover: blob('cover'),
 		isbn: uuid('isbn'),
+		stars: stars('stars'),
 	}, (t) => [
 		uniqueIndex('books_title_uq').on(t.authorId, t.title),
 		index('books_pub_idx').on(t.published.desc()),
@@ -132,7 +140,7 @@ function v1() {
 	]);
 	const tags = firebirdTable('book_tags', {
 		bookId: integer('book_id').notNull(),
-		tag: varchar('tag', { length: 30 }).notNull(),
+		tag: tagText('tag').notNull(),
 	}, (t) => [
 		primaryKey({ columns: [t.bookId, t.tag] }),
 		foreignKey({ columns: [t.bookId], foreignColumns: [books.id] }).onDelete('cascade'),
@@ -314,6 +322,9 @@ describe('kit: generate, apply, introspect', () => {
 		);
 		expect(source).toContain("input: { minId: { type: 'integer', default: 0 } },".replace('minId', 'min_id'));
 		expect(source).toContain("output: { id: 'integer', bio: 'blob sub_type text' },");
+		expect(source).toContain("export const stars = firebirdDomain('stars', { type: 'numeric(3, 1)', notNull: true, default: 5, check: sql`value between 0 and 10` });");
+		expect(source).toContain("\tstars: stars('stars'),");
+		expect(source).toContain("\ttag: tagText('tag').notNull(),");
 		expect(source).toContain("input: { x: { type: 'integer', notNull: true } },\n\treturns: 'bigint',\n\tdeterministic: true,\n\tbody: `begin return x * 2; end`,");
 		const pulled = fromSchema(await load(source));
 		expect(structure(pulled)).toEqual(structure(snapshot));
@@ -349,6 +360,8 @@ describe('kit: generate, apply, introspect', () => {
 		expect(statements.filter((x) => x.startsWith('DROP VIEW'))).toEqual(['DROP VIEW "PROLIFIC_AUTHORS";', 'DROP VIEW "AUTHOR_NAMES";']);
 		expect(statements.filter((x) => x.startsWith('CREATE VIEW')).map((x) => x.split(' ')[2])).toEqual(['"AUTHOR_NAMES"', '"PROLIFIC_AUTHORS"']);
 		expect(statements).toContain('ALTER SEQUENCE "BOOK_IDS" INCREMENT BY 20;');
+		// TAG_TEXT goes once BOOK_TAGS, its only user, is dropped
+		expect(statements.indexOf('DROP DOMAIN "TAG_TEXT";')).toBeGreaterThan(statements.indexOf('DROP TABLE "BOOK_TAGS";'));
 		// the trigger and the procedure use BIO: dropped / emptied before the rename, rebuilt after it
 		const at = (prefix: string) => statements.findIndex((x) => x.startsWith(prefix));
 		const rename = at('ALTER TABLE "AUTHORS" ALTER COLUMN "BIO"');
@@ -367,6 +380,60 @@ describe('kit: generate, apply, introspect', () => {
 		const after = await introspect(query);
 		expect(structure(after.snapshot)).toEqual(structure(next));
 		void authors;
+	});
+
+	it('creates, alters and drops domains, and moves columns onto and off them', async (ctx) => {
+		if (browser) ctx.skip();
+		const amount1 = firebirdDomain('dm_amount', { type: 'numeric(9, 2)', default: 0, check: sql`value >= 0` });
+		const amount2 = firebirdDomain('dm_amount', { type: 'numeric(12, 2)', notNull: true, check: sql`value >= -1` }); // wider, no default, NOT NULL, other check
+		const code = firebirdDomain('dm_code', { type: 'varchar(8)' });
+		const items1 = firebirdTable('dm_items', {
+			id: integer('id').primaryKey(),
+			amount: amount1('amount'),
+			code: varchar('code', { length: 8 }),
+			note: code('note').default('n/a'),
+		}, (t) => [index('dm_items_amount_idx').on(t.amount)]);
+		const items2 = firebirdTable('dm_items', {
+			id: integer('id').primaryKey(),
+			amount: amount2('amount'),
+			code: code('code').notNull(), // onto the domain
+			note: varchar('note', { length: 8 }).default('n/a'), // off it
+		}, (t) => [index('dm_items_amount_idx').on(t.amount)]);
+		const base = (await introspect(query)).snapshot;
+		const merge = (e: FirebirdSnapshot): FirebirdSnapshot => ({ ...base, tables: { ...base.tables, ...e.tables }, domains: { ...base.domains, ...e.domains } });
+		const only = (s: FirebirdSnapshot) => ({ table: s.tables.DM_ITEMS, amount: s.domains!.DM_AMOUNT, code: s.domains!.DM_CODE });
+
+		const first = fromSchema({ items1 });
+		const created = diffSnapshots(base, merge(first)).statements;
+		expect(created[0]).toBe('CREATE DOMAIN "DM_AMOUNT" AS NUMERIC(9, 2) DEFAULT 0 CHECK (value >= 0);');
+		expect(created).toContain('CREATE TABLE "DM_ITEMS" (\n\t"ID" INTEGER NOT NULL,\n\t"AMOUNT" "DM_AMOUNT",\n\t"CODE" VARCHAR(8),\n\t"NOTE" "DM_CODE" DEFAULT \'n/a\',\n\tCONSTRAINT "DM_ITEMS_PKEY" PRIMARY KEY ("ID")\n);');
+		await apply(created);
+		expect(only((await introspect(query)).snapshot)).toEqual(only(first));
+		await query(`insert into dm_items (id, code) values (1, 'abc')`);
+		expect(await query('select amount, note from dm_items')).toEqual([{ AMOUNT: 0, NOTE: 'n/a' }]);
+
+		const second = fromSchema({ items2 });
+		const { statements } = diffSnapshots((await introspect(query)).snapshot, merge(second));
+		expect(statements).toEqual(
+			expect.arrayContaining([
+				'ALTER DOMAIN "DM_AMOUNT" TYPE NUMERIC(12, 2);',
+				'ALTER DOMAIN "DM_AMOUNT" DROP DEFAULT;',
+				'ALTER DOMAIN "DM_AMOUNT" SET NOT NULL;',
+				'ALTER DOMAIN "DM_AMOUNT" DROP CONSTRAINT;',
+				'ALTER DOMAIN "DM_AMOUNT" ADD CHECK (value >= -1);',
+				'ALTER TABLE "DM_ITEMS" ALTER COLUMN "CODE" TYPE "DM_CODE";',
+				'ALTER TABLE "DM_ITEMS" ALTER COLUMN "NOTE" TYPE VARCHAR(8);',
+			]),
+		);
+		// the index on AMOUNT is rebuilt around the domain's type change
+		expect(statements.indexOf('DROP INDEX "DM_ITEMS_AMOUNT_IDX";')).toBeLessThan(statements.indexOf('ALTER DOMAIN "DM_AMOUNT" TYPE NUMERIC(12, 2);'));
+		await apply(statements);
+		expect(only((await introspect(query)).snapshot)).toEqual(only(second));
+		expect(await query('select amount, code, note from dm_items')).toEqual([{ AMOUNT: 0, CODE: 'abc', NOTE: 'n/a' }]);
+
+		await apply(diffSnapshots((await introspect(query)).snapshot, base).statements);
+		const after = (await introspect(query)).snapshot;
+		expect([after.tables.DM_ITEMS, after.domains!.DM_AMOUNT, after.domains!.DM_CODE]).toEqual([undefined, undefined, undefined]);
 	});
 
 	it('drops triggers, procedures, functions and views that use each other', async (ctx) => {
@@ -425,7 +492,7 @@ describe('kit: generate, apply, introspect', () => {
 		const before = tables({ id: 'id', code: 'code', k: 'k', parentId: 'parent_id' });
 		const after = tables({ id: 'pid', code: 'ref', k: 'k2', parentId: 'parent_ref' });
 		const base = await introspect(query);
-		await apply(diffSnapshots({ ...base.snapshot, tables: {} }, before).statements);
+		await apply(diffSnapshots(none(base.snapshot), before).statements);
 		await apply([`insert into rn_parent (id, code, k) values (1, 'abc', 5)`, `insert into rn_child (id, parent_id) values (10, 1)`]);
 		const renames = [
 			{ table: 'RN_PARENT', from: 'ID', to: 'PID' },
@@ -451,13 +518,13 @@ describe('kit: generate, apply, introspect', () => {
 		if (browser || major < 4) ctx.skip();
 		const counters = (identity: (c: any) => any) => fromSchema({ t: firebirdTable('counters', { id: identity(integer('id')), n: integer('n') }) });
 		const base = await introspect(query);
-		const only = (s: FirebirdSnapshot) => ({ ...s, tables: { COUNTERS: s.tables.COUNTERS! } });
+		const only = (s: FirebirdSnapshot) => ({ ...none(s), tables: { COUNTERS: s.tables.COUNTERS! } });
 		const steps = [
 			counters((c) => c.generatedByDefaultAsIdentity({ increment: 5 })),
 			counters((c) => c.generatedAlwaysAsIdentity({ increment: 2 })),
 			counters((c) => c.notNull()),
 		];
-		let prev: FirebirdSnapshot = { ...base.snapshot, tables: {} };
+		let prev: FirebirdSnapshot = none(base.snapshot);
 		for (const next of steps) {
 			const { statements } = diffSnapshots(prev, next);
 			await apply(statements);
@@ -493,10 +560,12 @@ describe('kit: generate, apply, introspect', () => {
 			body: 'begin select count(*) from sales.orders where total >= :min_total into :n; suspend; end',
 		});
 		const half = firebirdFunction('half', { schema: 'sales', input: { x: 'integer' }, returns: 'integer', body: 'begin return x / 2; end' });
+		const region = firebirdDomain('region', { schema: sales, type: 'char(2)', default: 'eu' });
+		const regions = sales.table('regions', { code: region('code').notNull().primaryKey() });
 		const base = await introspect(query);
-		const next = fromSchema({ sales, customers, orders, orderIds, bigOrders, ordersBi, orderCount, half });
+		const next = fromSchema({ sales, customers, orders, orderIds, bigOrders, ordersBi, orderCount, half, regions });
 		// keep the objects from the earlier tests out of this diff
-		const prev = { ...base.snapshot, tables: {}, sequences: {}, views: {}, triggers: {}, procedures: {}, functions: {} };
+		const prev = none(base.snapshot);
 		const { statements } = diffSnapshots(prev, next);
 		await apply(statements);
 		const after = await introspect(query);
@@ -508,6 +577,10 @@ describe('kit: generate, apply, introspect', () => {
 		expect(after.snapshot.triggers!['SALES.ORDERS_BI']).toEqual(next.triggers!['SALES.ORDERS_BI']);
 		expect(after.snapshot.procedures!['SALES.ORDER_COUNT']).toEqual(next.procedures!['SALES.ORDER_COUNT']);
 		expect(after.snapshot.functions!['SALES.HALF']).toEqual(next.functions!['SALES.HALF']);
+		expect(after.snapshot.domains!['SALES.REGION']).toEqual({ name: 'REGION', schema: 'SALES', type: 'CHAR(2)', default: "'eu'" });
+		expect(after.snapshot.tables['SALES.REGIONS']!.columns.CODE!.type).toBe('"SALES"."REGION"');
+		const { source } = generateSchemaSource({ ...none(after.snapshot), schemas: ['SALES'], domains: { 'SALES.REGION': after.snapshot.domains!['SALES.REGION']! } });
+		expect(source).toContain("export const region = firebirdDomain('region', { schema: salesSchema, type: 'char(2)', default: 'eu' });");
 		const db = drizzle(attachment);
 		await db.insert(orders).values({ id: 1, total: '250' });
 		expect(await db.select({ id: bigOrders.id }).from(bigOrders)).toEqual([{ id: 1 }]);
@@ -661,6 +734,10 @@ describe('kit: push', () => {
 
 			// a trigger made by hand: push leaves triggers alone while the schema declares none
 			await db.queryAsync(`create trigger notes_bi for notes before insert as begin new.text_body = trim(new.text_body); end`);
+			expect((await push({ ...config, tablesFilter: '!legacy_*' }, { base: dir })).statements).toEqual([]);
+			// and a domain made by hand: while the schema declares none, its columns compare by their base type
+			await db.queryAsync('create domain d_body as varchar(20)');
+			await db.queryAsync('alter table notes alter column text_body type d_body');
 			expect((await push({ ...config, tablesFilter: '!legacy_*' }, { base: dir })).statements).toEqual([]);
 		} finally {
 			await db.dropAsync();

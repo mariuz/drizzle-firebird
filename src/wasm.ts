@@ -39,6 +39,7 @@ export { firebirdCastType } from './dialect.js';
 export {
 	callFunction,
 	executeProcedure,
+	firebirdDomain,
 	firebirdFunction,
 	firebirdProcedure,
 	firebirdSchema,
@@ -52,6 +53,8 @@ export {
 	selectProcedure,
 } from './schema.js';
 export type {
+	FirebirdDomain,
+	FirebirdDomainConfig,
 	FirebirdFunctionConfig,
 	FirebirdParameter,
 	FirebirdProcedureConfig,

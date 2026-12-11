@@ -1,5 +1,6 @@
 import type { FirebirdIdentifierCase } from '../dialect.js';
 import {
+	domainRef,
 	shortName,
 	tableKey,
 	type FirebirdColumnSnapshot,
@@ -130,6 +131,15 @@ export function generateSchemaSource(snapshot: FirebirdSnapshot, options: Firebi
 
 	const imports = new Set<string>();
 	let usesSql = false;
+	/** A default as SQL text → the value to write: a JS literal when it is one, else sql`…`. */
+	const sqlValue = (d: string) => {
+		const quoted = /^'((?:[^']|'')*)'$/s.exec(d);
+		if (quoted) return str(quoted[1]!.replace(/''/g, "'"));
+		if (/^-?\d+(\.\d+)?$/.test(d) && String(Number(d)) === d) return d;
+		if (/^(TRUE|FALSE|NULL)$/i.test(d)) return d.toLowerCase();
+		usesSql = true;
+		return `sql\`${tpl(d)}\``;
+	};
 	const vars = new Set<string>();
 	const tableVars = new Map<string, string>();
 	const schemaVars = new Map<string, string>();
@@ -162,6 +172,22 @@ export function generateSchemaSource(snapshot: FirebirdSnapshot, options: Firebi
 		blocks.push(`export const ${v} = ${factory}(${str(nameOf(sequence.name))}${options.length ? `, { ${options.join(', ')} }` : ''});`);
 	}
 
+	const domainVars = new Map<string, string>();
+	for (const domain of Object.values(snapshot.domains ?? {})) {
+		imports.add('firebirdDomain');
+		const v = unique(camel(domain.name), vars);
+		domainVars.set(domainRef(domain), v);
+		const options = [`type: ${str(domain.type.toLowerCase())}`];
+		if (domain.schema) options.unshift(`schema: ${schemaVars.get(domain.schema)}`);
+		if (domain.notNull) options.push('notNull: true');
+		if (domain.default !== undefined) options.push(`default: ${sqlValue(domain.default)}`);
+		if (domain.check !== undefined) {
+			usesSql = true;
+			options.push(`check: sql\`${tpl(domain.check)}\``);
+		}
+		blocks.push(`export const ${v} = firebirdDomain(${str(nameOf(domain.name))}, { ${options.join(', ')} });`);
+	}
+
 	for (const table of tables) {
 		const key = tableKey(table);
 		const props = columnProps.get(key)!;
@@ -170,7 +196,8 @@ export function generateSchemaSource(snapshot: FirebirdSnapshot, options: Firebi
 		const inlinePk = pk && pk.columns.length === 1 && pk.name === shortName(`${table.name}_PKEY`) && upper;
 
 		const columnLines = Object.values(table.columns).map((column) => {
-			const b = builder(column, nameOf(column.name));
+			const domainVar = domainVars.get(column.type);
+			const b: Builder = domainVar ? { call: `${domainVar}(${str(nameOf(column.name))})`, imports: [] } : builder(column, nameOf(column.name));
 			for (const i of b.imports) imports.add(i);
 			let call = b.call;
 			if (inlinePk && pk!.columns[0] === column.name) call += '.primaryKey()';
@@ -270,19 +297,7 @@ export function generateSchemaSource(snapshot: FirebirdSnapshot, options: Firebi
 		if (!p.notNull && p.default === undefined) return type;
 		const parts = [`type: ${type}`];
 		if (p.notNull) parts.push('notNull: true');
-		if (p.default !== undefined) {
-			const d = p.default;
-			const quoted = /^'((?:[^']|'')*)'$/s.exec(d);
-			let value: string;
-			if (quoted) value = str(quoted[1]!.replace(/''/g, "'"));
-			else if (/^-?\d+(\.\d+)?$/.test(d) && String(Number(d)) === d) value = d;
-			else if (/^(TRUE|FALSE|NULL)$/i.test(d)) value = d.toLowerCase();
-			else {
-				usesSql = true;
-				value = `sql\`${tpl(d)}\``;
-			}
-			parts.push(`default: ${value}`);
-		}
+		if (p.default !== undefined) parts.push(`default: ${sqlValue(p.default)}`);
 		return `{ ${parts.join(', ')} }`;
 	};
 	const parameters = (list: FirebirdParameterSnapshot[]) =>

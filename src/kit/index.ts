@@ -9,6 +9,7 @@
  *   export    the whole schema as SQL
  *   drop      remove the latest migration
  *   up        rewrite older snapshots in the current format
+ *   studio    a web UI to browse and edit the database
  */
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -22,6 +23,7 @@ import { diffSnapshots, losesData, renameCandidates, type FirebirdColumnRename }
 import { filterSnapshot, hasFilter } from './filter.js';
 import { journalPath, readJournal, readLatestSnapshot, snapshotPath, writeMigration } from './files.js';
 import { introspect } from './introspect.js';
+import { startStudio, type FirebirdStudio } from './studio.js';
 import { EMPTY_SNAPSHOT_ID, emptySnapshot, fromSchema, inlineDomains, normalizeSnapshot, SNAPSHOT_VERSION, type FirebirdSnapshot } from './snapshot.js';
 
 export { defineConfig, loadConfig, type FirebirdKitConfig } from './config.js';
@@ -38,6 +40,7 @@ export {
 export { readJournal, readLatestSnapshot, writeMigration, type FirebirdJournal } from './files.js';
 export { filterSnapshot, matcher, type FirebirdObjectFilter } from './filter.js';
 export { introspect, type FirebirdIntrospectionQuery, type FirebirdIntrospection } from './introspect.js';
+export { startStudio, type FirebirdStudio, type FirebirdStudioOptions } from './studio.js';
 export * from './snapshot.js';
 
 const DEFAULT_OUT = './drizzle';
@@ -349,4 +352,26 @@ export function up(config: FirebirdKitConfig, options: { base?: string } = {}): 
 		}
 	}
 	return { upgraded };
+}
+
+/**
+ * Serve drizzle-firebird studio for the config's database on 127.0.0.1 (port
+ * 4983 unless given): browse tables and views, edit rows, run SQL. Open the
+ * returned `url`, which carries the run's token; close() stops it.
+ */
+export async function studio(config: FirebirdKitConfig, options: { port?: number; host?: string } = {}): Promise<FirebirdStudio> {
+	const db = await Firebird.attachAsync(connectionOptions(config));
+	try {
+		const running = await startStudio(db, { ...options, introspect: async () => (await introspectDatabase(config, db)).snapshot });
+		return {
+			...running,
+			close: async () => {
+				await running.close();
+				await db.detachAsync();
+			},
+		};
+	} catch (error) {
+		await db.detachAsync();
+		throw error;
+	}
 }

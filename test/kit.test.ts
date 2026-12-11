@@ -45,6 +45,8 @@ import { generateSchemaSource } from '../src/kit/codegen.js';
 import { diffSnapshots } from '../src/kit/diff.js';
 import { check as checkMigrations, drop, exportSql, generate, losesData, push, readLatestSnapshot, up } from '../src/kit/index.js';
 import { filterSnapshot, matcher } from '../src/kit/filter.js';
+import { startStudio } from '../src/kit/studio.js';
+import { request } from 'node:http';
 import { readMigrations } from '../src/migrator.js';
 import { introspect } from '../src/kit/introspect.js';
 import { canonicalType, fromSchema, shortName, type FirebirdSnapshot } from '../src/kit/snapshot.js';
@@ -741,6 +743,74 @@ describe('kit: push', () => {
 			expect((await push({ ...config, tablesFilter: '!legacy_*' }, { base: dir })).statements).toEqual([]);
 		} finally {
 			await db.dropAsync();
+		}
+	});
+});
+
+describe('kit: studio', () => {
+	it('browses, edits and queries over a token-guarded local API', async (ctx) => {
+		if (browser) ctx.skip();
+		await apply([
+			'CREATE TABLE "ST_ITEMS" ("ID" INTEGER NOT NULL PRIMARY KEY, "NAME" VARCHAR(20), "FLAG" BOOLEAN, "AT" TIMESTAMP, "DATA" BLOB SUB_TYPE BINARY);',
+			'CREATE TABLE "ST_LOG" ("MSG" VARCHAR(20));',
+		]);
+		const studio = await startStudio(attachment, { port: 0, introspect: async () => (await introspect(query)).snapshot });
+		try {
+			const token = new URL(studio.url).searchParams.get('token')!;
+			const origin = new URL(studio.url).origin;
+			const call = async (path: string, body: unknown, headers: Record<string, string> = { 'x-studio-token': token }) => {
+				const res = await fetch(origin + path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+				return { status: res.status, body: (await res.json()) as any };
+			};
+
+			expect((await fetch(studio.url)).status).toBe(200);
+			expect(await (await fetch(studio.url)).text()).toContain('drizzle-firebird studio');
+			expect((await fetch(origin + '/')).status).toBe(403);
+			expect((await call('/api/structure', {}, {})).status).toBe(403);
+			expect((await call('/api/structure', {}, { 'x-studio-token': token, origin: 'https://evil.example' })).status).toBe(403);
+			// a page reaching 127.0.0.1 through another host name (DNS rebinding) sends that name as Host
+			const rebound = await new Promise<number>((resolve, reject) => {
+				const req = request(origin + '/api/structure', { method: 'POST', headers: { host: 'evil.example', 'x-studio-token': token, 'content-type': 'application/json' } }, (res) => {
+					res.resume();
+					resolve(res.statusCode!);
+				});
+				req.on('error', reject);
+				req.end('{}');
+			});
+			expect(rebound).toBe(403);
+
+			const { relations } = (await call('/api/structure', {})).body;
+			const items = relations.find((r: any) => r.key === 'ST_ITEMS');
+			expect(items).toMatchObject({ kind: 'table', primaryKey: ['ID'] });
+			expect(items.columns.find((c: any) => c.name === 'DATA')).toMatchObject({ binary: true });
+
+			expect((await call('/api/insert', { relation: 'ST_ITEMS', values: { ID: '1', NAME: 'one', FLAG: true, AT: '2026-01-02 03:04:05' } })).status).toBe(200);
+			expect((await call('/api/insert', { relation: 'ST_ITEMS', values: { ID: 2, NAME: 'two' } })).status).toBe(200);
+			await query(`update st_items set data = x'0102' where id = 1`);
+			const page = (await call('/api/rows', { relation: 'ST_ITEMS', orderBy: 'ID', desc: true, limit: 1 })).body;
+			expect(page.total).toBe(2);
+			expect(page.rows).toEqual([{ ID: 2, NAME: 'two', FLAG: null, AT: null, DATA: null }]);
+			const first = (await call('/api/rows', { relation: 'ST_ITEMS', offset: 0, limit: 10 })).body.rows[0];
+			expect(first).toMatchObject({ ID: 1, NAME: 'one', FLAG: true, DATA: 2 }); // binary blobs as their size
+			expect(first.AT).toBe('2026-01-02 03:04:05'); // as Firebird writes it, so it saves back as shown
+
+			expect((await call('/api/update', { relation: 'ST_ITEMS', key: { ID: 2 }, values: { NAME: null, FLAG: false } })).status).toBe(200);
+			expect(await query('select name, flag from st_items where id = 2')).toEqual([{ NAME: null, FLAG: false }]);
+			expect((await call('/api/update', { relation: 'ST_ITEMS', key: { ID: 2 }, values: { DATA: 'x' } })).body.error).toMatch(/can't be set/);
+			expect((await call('/api/update', { relation: 'ST_ITEMS', key: { ID: 2 }, values: { NOPE: 1 } })).body.error).toMatch(/has no column NOPE/);
+			expect((await call('/api/update', { relation: 'ST_LOG', key: {}, values: { MSG: 'x' } })).body.error).toMatch(/no primary key/);
+			expect((await call('/api/delete', { relation: 'ST_ITEMS', key: { ID: 2 } })).status).toBe(200);
+			expect((await call('/api/rows', { relation: 'NOPE' })).status).toBe(404);
+
+			const sqlResult = (await call('/api/sql', { sql: 'select id, name from st_items' })).body;
+			expect(sqlResult.rows).toEqual([{ ID: 1, NAME: 'one' }]);
+			expect((await call('/api/sql', { sql: 'select nope from st_items' })).body.error).toMatch(/NOPE/);
+			// DDL refreshes the structure
+			await call('/api/sql', { sql: 'create table st_more (id integer)' });
+			expect((await call('/api/structure', {})).body.relations.map((r: any) => r.key)).toContain('ST_MORE');
+		} finally {
+			await studio.close();
+			await apply(['DROP TABLE "ST_ITEMS";', 'DROP TABLE "ST_LOG";', 'DROP TABLE "ST_MORE";']);
 		}
 	});
 });

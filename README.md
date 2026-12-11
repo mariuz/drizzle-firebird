@@ -440,7 +440,7 @@ SET TERM ; ^
 
 ### Generating migrations: the `drizzle-firebird` CLI
 
-drizzle-kit has no Firebird dialect, so drizzle-firebird ships its own CLI. It covers drizzle-kit's `generate`, `migrate`, `pull`, `push`, `check`, `export`, `drop` and `up`:
+drizzle-kit has no Firebird dialect, so drizzle-firebird ships its own CLI. It covers drizzle-kit's `generate`, `migrate`, `pull`, `push`, `check`, `export`, `drop`, `up` and `studio`:
 
 ```ts
 // drizzle-firebird.config.ts
@@ -467,6 +467,7 @@ npx drizzle-firebird check                       # fails if the migrations folde
 npx drizzle-firebird export > schema.sql         # the whole schema as SQL
 npx drizzle-firebird drop                        # remove the latest migration
 npx drizzle-firebird up                          # rewrite older snapshots in the current format
+npx drizzle-firebird studio                      # browse and edit the database in a local web UI
 ```
 
 - **generate** compares your schema with the snapshot of the last migration (`drizzle/meta/*.json`) and writes the DDL in drizzle-kit's layout. It prints warnings for anything that can lose data; read the SQL before you apply it. `--custom` writes an empty migration to fill in by hand (data fixes, packages, anything else). It covers:
@@ -487,10 +488,11 @@ npx drizzle-firebird up                          # rewrite older snapshots in th
 - **check** verifies the journal, the SQL files and the snapshot chain, which catches migrations generated on two branches. It also fails when the schema has changes that no migration holds yet, which is useful in CI.
 - **export** prints the DDL that creates the whole schema (what a first migration would hold) to stdout, for review or for setting up a database without the migrations table.
 - **up** rewrites the snapshots in `meta/` in the format this drizzle-firebird writes. Each release reads older snapshots as they are, so this is optional; it gives the files one shape. A snapshot written by a newer drizzle-firebird is refused (by `generate`, `check` and `up`) rather than misread.
+- **studio** serves a web UI on `http://127.0.0.1:4983` (`--port`, `--host`). The sidebar lists tables and views; grids page and sort. Rows of tables with a primary key can be added, edited and deleted. A SQL console runs any statement. Dates show as Firebird writes them, in local time, so an edited value saves back as shown. Binary BLOBs show their size. The link printed at start holds a per-run token; the API refuses calls without it and calls from other origins or host names, so web pages can't reach it. It isn't drizzle-kit's Studio, which has no Firebird driver. In code, `studio(config)` (or `startStudio(attachment, …)`) starts it and returns `{ url, close }`.
 - **drop** removes the latest migration: its SQL file, its snapshot and its journal entry. Run `generate` again to rewrite it. Only the latest can go, so the snapshot chain stays whole, and a database it already ran on keeps its changes. It asks first; `--force` skips the question.
 - Schema files written in TypeScript are loaded with [esbuild](https://esbuild.github.io) (`npm i -D esbuild`). On Node 22.18 and later, files that need no transpiling also load without it.
 - Names drizzle derives (`users_email_unique`, foreign key names, …) are shortened to Firebird 3's 31-character limit, with a hash suffix so they stay stable.
-- The same steps are functions in `drizzle-firebird/kit` (`generate`, `pull`, `push`, `check`, `migrate`, `exportSql`, `drop`, `up`, `filterSnapshot`, `losesData`, `diffSnapshots`, `introspect`, `generateSchemaSource`), for your own tooling.
+- The same steps are functions in `drizzle-firebird/kit` (`generate`, `pull`, `push`, `check`, `migrate`, `exportSql`, `drop`, `up`, `studio`, `filterSnapshot`, `losesData`, `diffSnapshots`, `introspect`, `generateSchemaSource`), for your own tooling.
 
 ## How it works
 
@@ -538,7 +540,7 @@ The overhead column is the median of paired differences (each drizzle run minus 
 
 ## Limitations
 
-- **No drizzle-kit.** drizzle-kit has no Firebird dialect; use the [`drizzle-firebird` CLI](#generating-migrations-the-drizzle-firebird-cli) instead. It has no `studio`; packages go in `--custom` migrations.
+- **No drizzle-kit.** drizzle-kit has no Firebird dialect; use the [`drizzle-firebird` CLI](#generating-migrations-the-drizzle-firebird-cli) instead. Packages go in `--custom` migrations.
 - Not supported by Firebird, and rejected with a clear error: upserts on `insert … select`, `UPDATE … FROM`, `INTERSECT`/`EXCEPT`, `DISTINCT ON`, `FOR SHARE`, `WITH … INSERT`. NOWAIT is a transaction option (`{ wait: false }`).
 - `RETURNING` on an `UPDATE`/`DELETE` that touches more than one row needs Firebird 5. (Multi-row *inserts* with `returning()` work on every version, since each row is its own statement.)
 - Untyped parameters in a select list (`select ? from …`) fail with "Data type unknown"; wrap them in `cast(… as …)`.

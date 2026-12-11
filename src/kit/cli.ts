@@ -3,7 +3,7 @@ import { relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { parseArgs } from 'node:util';
 import { loadConfig } from './config.js';
-import { check, drop, exportSql, generate, migrate, pull, push, readJournal, up, type FirebirdColumnRename, type FirebirdRenameResolver } from './index.js';
+import { check, drop, exportSql, generate, migrate, pull, push, readJournal, studio, up, type FirebirdColumnRename, type FirebirdRenameResolver } from './index.js';
 
 const HELP = `drizzle-firebird: migrations and introspection for drizzle-firebird
 
@@ -18,6 +18,7 @@ Commands:
   export     print the whole schema as SQL
   drop       remove the latest migration (its SQL, snapshot and journal entry)
   up         rewrite the snapshots of older drizzle-firebird versions in the current format
+  studio     a web UI on 127.0.0.1 to browse and edit the database and run SQL
 
 Options:
   --config <file>          config file (default: drizzle-firebird.config.ts / .js in the current folder)
@@ -29,6 +30,8 @@ Options:
   --strict                 push: ask before running any statement (the default; config strict: false
                            asks only when a table, column or sequence is dropped)
   --verbose                push: print the statements (the default; config verbose: false prints the count)
+  --port <n>               studio: port (default 4983)
+  --host <host>            studio: address to listen on (default 127.0.0.1)
   -h, --help
 
 When columns of a table were dropped and others added, generate and push ask
@@ -86,6 +89,8 @@ async function main(argv: string[]): Promise<number> {
 			force: { type: 'boolean' },
 			strict: { type: 'boolean' },
 			verbose: { type: 'boolean' },
+			port: { type: 'string' },
+			host: { type: 'string' },
 			help: { type: 'boolean', short: 'h' },
 		},
 	});
@@ -180,6 +185,17 @@ async function main(argv: string[]): Promise<number> {
 			}
 			const result = drop(config, { base });
 			console.log(result.tag ? `Removed ${result.tag} (${result.files.map(rel).join(', ')})` : 'There are no migrations.');
+			return 0;
+		}
+		case 'studio': {
+			const running = await studio(config, { port: values.port === undefined ? undefined : Number(values.port), host: values.host });
+			console.log(`drizzle-firebird studio is running: ${running.url}\n(the link holds this run's access token; Ctrl+C stops it)`);
+			await new Promise<void>((resolve) => {
+				const stop = () => resolve();
+				process.once('SIGINT', stop);
+				process.once('SIGTERM', stop);
+			});
+			await running.close();
 			return 0;
 		}
 		case 'up': {

@@ -10,6 +10,7 @@ import {
 	type FirebirdSnapshot,
 	type FirebirdTableSnapshot,
 } from './snapshot.js';
+import { domainRef, type FirebirdDomainSnapshot } from './snapshot.js';
 import { diffPsql, droppedRoutines, mentions } from './diff-psql.js';
 
 /*
@@ -235,11 +236,13 @@ export function diffSnapshots(original: FirebirdSnapshot, next: FirebirdSnapshot
 	// Firebird cannot change the type of a column that a key or index uses:
 	// those are dropped and created again around the change, and so are the
 	// foreign keys that point at a rebuilt key.
+	// a domain's type change retypes its columns
+	const domains = diffDomains(prev.domains ?? {}, next.domains ?? {}, warnings);
 	const retyped = new Set<string>(renamed);
 	for (const key of kept) {
 		for (const [name, column] of Object.entries(next.tables[key]!.columns)) {
 			const old = prev.tables[key]!.columns[name];
-			if (old && old.type !== column.type) retyped.add(`${key}\0${name}`);
+			if (old && (old.type !== column.type || domains.retyped.has(column.type))) retyped.add(`${key}\0${name}`);
 		}
 	}
 	const touches = (key: string, columns: string[]) => columns.some((c) => retyped.has(`${key}\0${c}`));
@@ -386,6 +389,7 @@ export function diffSnapshots(original: FirebirdSnapshot, next: FirebirdSnapshot
 	return {
 		statements: [
 			...createSchemas,
+			...domains.create,
 			...seq.create,
 			...psql.dropTriggers,
 			...psql.freeRoutines,
@@ -397,6 +401,7 @@ export function diffSnapshots(original: FirebirdSnapshot, next: FirebirdSnapshot
 			...createTables,
 			...dropComputed,
 			...renameColumns,
+			...domains.alter,
 			...alterColumns,
 			...addConstraints,
 			...createIndexes,
@@ -406,11 +411,52 @@ export function diffSnapshots(original: FirebirdSnapshot, next: FirebirdSnapshot
 			...views.create,
 			...psql.routineBodies,
 			...psql.createTriggers,
+			...domains.drop,
 			...seq.drop,
 			...dropSchemas,
 		],
 		warnings,
 	};
+}
+
+function domainDefinition(d: FirebirdDomainSnapshot): string {
+	return `${d.type}${d.default !== undefined ? ` DEFAULT ${d.default}` : ''}${d.notNull ? ' NOT NULL' : ''}${d.check !== undefined ? ` CHECK (${d.check})` : ''}`;
+}
+
+/** Domains are created before the tables, altered with the columns, and dropped once no column uses them. */
+function diffDomains(
+	prev: Record<string, FirebirdDomainSnapshot>,
+	next: Record<string, FirebirdDomainSnapshot>,
+	warnings: string[],
+): { create: string[]; alter: string[]; drop: string[]; retyped: Set<string> } {
+	const create: string[] = [];
+	const alter: string[] = [];
+	const drop: string[] = [];
+	const retyped = new Set<string>();
+	for (const [key, d] of Object.entries(next)) {
+		const before = prev[key];
+		if (!before) {
+			create.push(`CREATE DOMAIN ${qt(d)} AS ${domainDefinition(d)};`);
+			continue;
+		}
+		const name = `ALTER DOMAIN ${qt(d)}`;
+		if (before.type !== d.type) {
+			alter.push(`${name} TYPE ${d.type};`);
+			retyped.add(domainRef(d));
+			warnings.push(`domain ${key}: type ${before.type} → ${d.type}. Firebird refuses changes that could lose data (shorter strings, other type families).`);
+		}
+		if (before.default !== d.default) alter.push(d.default === undefined ? `${name} DROP DEFAULT;` : `${name} SET DEFAULT ${d.default};`);
+		if (!!before.notNull !== !!d.notNull) {
+			alter.push(`${name} ${d.notNull ? 'SET' : 'DROP'} NOT NULL;`);
+			if (d.notNull) warnings.push(`domain ${key}: SET NOT NULL fails while a column of it holds NULLs.`);
+		}
+		if (before.check !== d.check) {
+			if (before.check !== undefined) alter.push(`${name} DROP CONSTRAINT;`);
+			if (d.check !== undefined) alter.push(`${name} ADD CHECK (${d.check});`);
+		}
+	}
+	for (const [key, d] of Object.entries(prev)) if (!(key in next)) drop.push(`DROP DOMAIN ${qt(d)};`);
+	return { create, alter, drop, retyped };
 }
 
 function diffSequences(

@@ -1,5 +1,5 @@
 import { entityKind, is } from 'drizzle-orm/entity';
-import { PgSchema, PgSequence, pgSequence, PgTable, pgView, QueryBuilder, ViewBuilder } from 'drizzle-orm/pg-core';
+import { customType, PgSchema, PgSequence, pgSequence, PgTable, pgView, QueryBuilder, ViewBuilder } from 'drizzle-orm/pg-core';
 import { sql, type SQL } from 'drizzle-orm/sql';
 import { FirebirdDialect } from './dialect.js';
 
@@ -205,4 +205,58 @@ export function selectProcedure(procedure: FirebirdProcedure, ...args: unknown[]
 export function callFunction<T = unknown>(fn: FirebirdFunction, ...args: unknown[]): SQL<T> {
 	if (!is(fn, FirebirdFunction)) throw new TypeError('drizzle-firebird: callFunction() takes a function from firebirdFunction()');
 	return sql<T>`${routineName(fn)}(${sql.join(args.map((a) => sql`${a}`), sql`, `)})`;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Domains                                                            */
+/* ------------------------------------------------------------------ */
+
+const DOMAIN = Symbol.for('drizzle-firebird:domain');
+
+export interface FirebirdDomainConfig {
+	/** The base type: `'integer'`, `'varchar(20)'`, `'numeric(10, 2)'`, … */
+	type: string;
+	notNull?: boolean;
+	default?: string | number | boolean | null | SQL;
+	/** The check, on `value`: `sql\`value > 0\`` or `'value > 0'`. */
+	check?: string | SQL;
+	/** Firebird 6 schema: a firebirdSchema() or its name. */
+	schema?: PgSchema | string;
+}
+
+/** A domain: call it to declare a column of that domain, `positiveInt('qty')`. */
+export interface FirebirdDomain<TData = unknown> {
+	(name: string): ReturnType<ReturnType<typeof customType<{ data: TData; driverData: unknown; config: { domain: FirebirdDomain<TData> } }>>>;
+	readonly domainName: string;
+	readonly config: FirebirdDomainConfig;
+	readonly [DOMAIN]: true;
+}
+
+export function isFirebirdDomain(value: unknown): value is FirebirdDomain {
+	return typeof value === 'function' && (value as { [DOMAIN]?: boolean })[DOMAIN] === true;
+}
+
+/**
+ * A domain (a named type with its default, NOT NULL and check), created and
+ * kept up to date by the kit. Columns of the domain are declared by calling it:
+ *
+ * ```ts
+ * export const positiveInt = firebirdDomain<number>('positive_int', { type: 'integer', check: sql`value > 0` });
+ * export const items = firebirdTable('items', { qty: positiveInt('qty').notNull() });
+ * ```
+ *
+ * `TData` is the column's TypeScript type (what node-firebird returns for the base type).
+ */
+export function firebirdDomain<TData = unknown>(name: string, config: FirebirdDomainConfig): FirebirdDomain<TData> {
+	const column = customType<{ data: TData; driverData: unknown; config: { domain: FirebirdDomain<TData> } }>({
+		// queries cast to the base type; the kit writes the domain
+		dataType: () => config.type,
+	});
+	const domain = ((columnName: string) => column(columnName, { domain })) as FirebirdDomain<TData>;
+	Object.defineProperties(domain, {
+		domainName: { value: name, enumerable: true },
+		config: { value: config, enumerable: true },
+		[DOMAIN]: { value: true },
+	});
+	return domain;
 }

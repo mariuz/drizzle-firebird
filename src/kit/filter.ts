@@ -57,6 +57,8 @@ export function filterSnapshot(snapshot: FirebirdSnapshot, filter: FirebirdObjec
 	const tables = pick(snapshot.tables);
 	const views = pick(snapshot.views);
 	const sequences = pick(snapshot.sequences);
+	// domains are types: only the schema filter applies
+	const domains = Object.fromEntries(Object.entries(snapshot.domains ?? {}).filter(([, d]) => schemaIn(d.schema ?? 'PUBLIC')));
 	const procedures = pick(snapshot.procedures);
 	const functions = pick(snapshot.functions);
 	const triggers = Object.fromEntries(
@@ -72,6 +74,7 @@ export function filterSnapshot(snapshot: FirebirdSnapshot, filter: FirebirdObjec
 		tables,
 		views,
 		sequences,
+		domains,
 		triggers,
 		procedures,
 		functions,

@@ -13,7 +13,7 @@ import {
 import { SQL } from 'drizzle-orm/sql';
 import { FirebirdDialect, type FirebirdIdentifierCase } from '../dialect.js';
 import type { Casing } from 'drizzle-orm/utils';
-import { FirebirdFunction, FirebirdProcedure, FirebirdTrigger, type FirebirdParameter } from '../schema.js';
+import { FirebirdFunction, FirebirdProcedure, FirebirdTrigger, isFirebirdDomain, type FirebirdDomain, type FirebirdParameter } from '../schema.js';
 
 /*
  * A snapshot is the database structure drizzle-firebird manages, in
@@ -104,6 +104,50 @@ export interface FirebirdViewSnapshot {
 	columns?: Record<string, { name: string; type: string }>;
 }
 
+export interface FirebirdDomainSnapshot {
+	name: string;
+	schema?: string;
+	type: string;
+	notNull?: boolean;
+	/** The default, as SQL. */
+	default?: string;
+	/** The check on VALUE, without `CHECK (…)`. */
+	check?: string;
+}
+
+/** How a column of a domain spells its type: the domain's quoted name. */
+export function domainRef(domain: { name: string; schema?: string }): string {
+	const q = (n: string) => `"${n.replace(/"/g, '""')}"`;
+	return domain.schema ? `${q(domain.schema)}.${q(domain.name)}` : q(domain.name);
+}
+
+/**
+ * The snapshot with each column of a domain given the domain's type, NOT NULL
+ * and default instead, and no domains: how drizzle-firebird read databases
+ * before it knew domains, for comparing with a schema that declares none.
+ */
+export function inlineDomains(snapshot: FirebirdSnapshot): FirebirdSnapshot {
+	const byRef = new Map(Object.values(snapshot.domains ?? {}).map((d) => [domainRef(d), d]));
+	if (!byRef.size) return snapshot;
+	const tables = Object.fromEntries(
+		Object.entries(snapshot.tables).map(([key, table]) => [
+			key,
+			{
+				...table,
+				columns: Object.fromEntries(
+					Object.entries(table.columns).map(([name, column]) => {
+						const d = byRef.get(column.type);
+						if (!d) return [name, column];
+						const def = column.default ?? (column.identity ? undefined : d.default);
+						return [name, { ...column, type: d.type, notNull: column.notNull || !!d.notNull, ...(def !== undefined ? { default: def } : {}) }];
+					}),
+				),
+			},
+		]),
+	);
+	return { ...snapshot, tables, domains: {} };
+}
+
 export type FirebirdTriggerEvent = 'insert' | 'update' | 'delete';
 
 export interface FirebirdTriggerSnapshot {
@@ -159,6 +203,8 @@ export interface FirebirdSnapshot {
 	sequences?: Record<string, FirebirdSequenceSnapshot>;
 	/** Absent in snapshots written before drizzle-firebird 0.11. */
 	views?: Record<string, FirebirdViewSnapshot>;
+	/** Absent in snapshots written before drizzle-firebird 0.12. Columns of a domain have its domainRef() as their type. */
+	domains?: Record<string, FirebirdDomainSnapshot>;
 	/** Absent in snapshots written before drizzle-firebird 0.12. */
 	triggers?: Record<string, FirebirdTriggerSnapshot>;
 	/** Absent in snapshots written before drizzle-firebird 0.12. */
@@ -197,11 +243,11 @@ export function normalizeSnapshot(raw: unknown, where = 'snapshot'): FirebirdSna
 	if (Number(s.version) > Number(SNAPSHOT_VERSION)) {
 		throw new Error(`drizzle-firebird kit: ${where} has format ${s.version}, newer than this drizzle-firebird reads (${SNAPSHOT_VERSION}): upgrade drizzle-firebird`);
 	}
-	return { ...s, version: SNAPSHOT_VERSION, schemas: s.schemas ?? [], tables: s.tables ?? {}, sequences: s.sequences ?? {}, views: s.views ?? {}, triggers: s.triggers ?? {}, procedures: s.procedures ?? {}, functions: s.functions ?? {} } as FirebirdSnapshot;
+	return { ...s, version: SNAPSHOT_VERSION, schemas: s.schemas ?? [], tables: s.tables ?? {}, sequences: s.sequences ?? {}, views: s.views ?? {}, domains: s.domains ?? {}, triggers: s.triggers ?? {}, procedures: s.procedures ?? {}, functions: s.functions ?? {} } as FirebirdSnapshot;
 }
 
 export function emptySnapshot(): FirebirdSnapshot {
-	return { version: SNAPSHOT_VERSION, dialect: 'firebird', id: EMPTY_SNAPSHOT_ID, prevId: '', schemas: [], tables: {}, sequences: {}, views: {}, triggers: {}, procedures: {}, functions: {} };
+	return { version: SNAPSHOT_VERSION, dialect: 'firebird', id: EMPTY_SNAPSHOT_ID, prevId: '', schemas: [], tables: {}, sequences: {}, views: {}, domains: {}, triggers: {}, procedures: {}, functions: {} };
 }
 
 export function tableKey(table: { name: string; schema?: string }): string {
@@ -388,6 +434,29 @@ export function fromSchema(modules: Record<string, unknown> | Array<Record<strin
 				...(def !== undefined ? { default: is(def, SQL) ? render(def) : literal(def) } : {}),
 			};
 		});
+	const domains = snapshot.domains!;
+	const declared = new Map<string, FirebirdDomain>();
+	/** A domain's snapshot, once per domain (exported, or reached through a column). */
+	const addDomain = (domain: FirebirdDomain): FirebirdDomainSnapshot => {
+		const { type, notNull, default: def, check, schema: schemaOption } = domain.config;
+		const schema = storedSchema(typeof schemaOption === 'string' || schemaOption === undefined ? schemaOption : schemaOption.schemaName);
+		const name = stored(domain.domainName);
+		const key = tableKey({ name, schema });
+		const seenDomain = declared.get(key);
+		if (seenDomain && seenDomain !== domain) throw new Error(`drizzle-firebird kit: domain ${key} is defined twice`);
+		if (seenDomain) return domains[key]!;
+		declared.set(key, domain);
+		addSchema(schema);
+		domains[key] = {
+			name,
+			...(schema ? { schema } : {}),
+			type: canonicalType(type, `domain ${key}`),
+			...(notNull ? { notNull: true } : {}),
+			...(def !== undefined ? { default: is(def, SQL) ? render(def) : literal(def) } : {}),
+			...(check !== undefined ? { check: is(check, SQL) ? render(check) : check.trim() } : {}),
+		};
+		return domains[key]!;
+	};
 	const routine = (kind: string, value: FirebirdProcedure | FirebirdFunction) => {
 		const schemaOption = value.config.schema;
 		const schema = storedSchema(typeof schemaOption === 'string' || schemaOption === undefined ? schemaOption : schemaOption.schemaName);
@@ -407,6 +476,10 @@ export function fromSchema(modules: Record<string, unknown> | Array<Record<strin
 			if (is(value, PgSchema)) {
 				const name = storedSchema(value.schemaName);
 				if (name && !snapshot.schemas.includes(name)) snapshot.schemas.push(name);
+				continue;
+			}
+			if (isFirebirdDomain(value)) {
+				addDomain(value);
 				continue;
 			}
 			if (is(value, FirebirdTrigger)) {
@@ -485,9 +558,10 @@ export function fromSchema(modules: Record<string, unknown> | Array<Record<strin
 
 			for (const column of config.columns) {
 				const name = colName(column);
+				const domain = (column as unknown as { config?: { fieldConfig?: { domain?: unknown } } }).config?.fieldConfig?.domain;
 				const col: FirebirdColumnSnapshot = {
 					name,
-					type: canonicalType(column.getSQLType(), `${where}.${name}`),
+					type: isFirebirdDomain(domain) ? domainRef(addDomain(domain)) : canonicalType(column.getSQLType(), `${where}.${name}`),
 					notNull: column.notNull || column.primary,
 				};
 				const identity = (column as unknown as {

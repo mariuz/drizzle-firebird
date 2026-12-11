@@ -425,3 +425,33 @@ describe('connection pool', () => {
 		}
 	});
 });
+
+describe('integers beyond 2^53', () => {
+	const exact = firebirdTable('kinds', {
+		id: integer('id').primaryKey(),
+		amount: numeric('amount', { precision: 18, scale: 2 }),
+		big: bigint('big', { mode: 'bigint' }),
+	});
+	const BIG = 2n ** 53n + 1n;
+
+	it('reads and writes them exactly through a pool drizzle-firebird creates (numericMode safe)', async () => {
+		// the browser client defaults to 'safe' itself; elsewhere drizzle({ connection }) creates a pool with it
+		const exactDb = browser ? db : drizzle({ connection: { ...connection }, poolSize: 1 });
+		try {
+			await attachment.queryAsync('insert into kinds (id, big, amount) values (900, 9007199254740993, 12345678901234567.89)');
+			await exactDb.insert(exact).values({ id: 901, big: BIG + 2n, amount: '-12345678901234567.89' });
+			const rows = await exactDb.select({ id: exact.id, big: exact.big, amount: exact.amount }).from(exact).where(gt(exact.id, 899)).orderBy(exact.id);
+			expect(rows).toEqual([
+				{ id: 900, big: BIG, amount: '12345678901234567.89' },
+				{ id: 901, big: BIG + 2n, amount: '-12345678901234567.89' },
+			]);
+			// an attachment made without numericMode (node-firebird's default 'lossy') rounds it
+			if (!browser) expect((await db.select({ big: exact.big }).from(exact).where(eq(exact.id, 900)))[0]!.big).toBe(BIG - 1n);
+			// values that fit stay numbers in raw results
+			expect((await exactDb.execute(sql`select cast(42 as bigint) as n from rdb$database`)).rows).toEqual([{ N: 42 }]);
+		} finally {
+			await attachment.queryAsync('delete from kinds where id > 899');
+			if (!browser) await (exactDb.$client as Firebird.ConnectionPool).destroy();
+		}
+	});
+});

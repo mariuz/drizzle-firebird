@@ -141,3 +141,20 @@ describe('drizzle-firebird/wasm', () => {
 		expect(Object.keys(result.metafile.inputs).filter((p) => /node-firebird|migrator|driver/.test(p))).toEqual([]);
 	});
 });
+
+describe('numericMode', () => {
+	const query = `select cast(9007199254740993 as bigint) as b, cast(42 as bigint) as s, cast(1.50 as numeric(18, 2)) as f from rdb$database`;
+	const read = async (numericMode?: 'lossy' | 'safe' | 'string') => {
+		const db = drizzle(engine(), numericMode ? { numericMode } : {});
+		return (await db.execute(sql.raw(query))).rows[0];
+	};
+
+	it("is 'safe' by default: numbers when exact, strings otherwise", async () => {
+		expect(await read()).toEqual({ B: '9007199254740993', S: 42, F: 1.5 });
+	});
+
+	it("follows node-firebird's 'string' and 'lossy'", async () => {
+		expect(await read('string')).toEqual({ B: '9007199254740993', S: '42', F: '1.50' });
+		expect(await read('lossy')).toEqual({ B: 9007199254740992, S: 42, F: 1.5 });
+	});
+});

@@ -34,7 +34,7 @@ npm install drizzle-firebird drizzle-orm node-firebird
 import * as Firebird from 'node-firebird';
 import { drizzle } from 'drizzle-firebird';
 
-// 1. Let drizzle-firebird create a node-firebird pool (blobAsText defaults to true)
+// 1. Let drizzle-firebird create a node-firebird pool (blobAsText: true and numericMode: 'safe' by default)
 const db = drizzle({
   connection: { host: 'localhost', port: 3050, database: '/data/app.fdb', user: 'SYSDBA', password: 'masterkey' },
   poolSize: 10,
@@ -51,7 +51,7 @@ Firebird.attach(options, (err, attachment) => {
 const db = drizzle(Firebird.pool(5, options));
 ```
 
-When you create the attachment yourself, set **`blobAsText: true`** so `BLOB SUB_TYPE TEXT` columns (including `text()` and `json()`) arrive as strings.
+When you create the attachment yourself, set **`blobAsText: true`** so `BLOB SUB_TYPE TEXT` columns (including `text()` and `json()`) arrive as strings, and **`numericMode: 'safe'`** so `BIGINT` and `NUMERIC` values beyond 2^53 arrive exact. node-firebird's default, `'lossy'`, rounds them to the nearest JavaScript number, which `bigint({ mode: 'bigint' })` and `numeric()` columns can't undo. Pools drizzle-firebird creates use both by default; options you pass win.
 
 `db.$client` is the underlying node-firebird `Database` or pool (call `db.$client.destroy()` / `detach()` to close it).
 
@@ -109,7 +109,7 @@ const notes = await db.query.notes.findMany({ with: { author: true } });
 [examples/browser](examples/browser) is a complete Vite app: a notes list stored in IndexedDB, with the engine in a Worker. CI builds it and runs it in headless Chromium. Setting up the engine's Worker and assets is firebird-wasm's part; its [integration guide](https://github.com/mariuz/electric-firebird/blob/main/docs/integration.md) covers bundlers, the threaded build and persistence.
 
 The API is the one from `drizzle-firebird`, with these differences:
-- **`drizzle(engine, config)`** takes a `FirebirdBrowser` (also `memory://` names, and the engine in Node). There are no pools or connection options. `config.lockTimeout` sets how long a writer waits for its turn (below). `db.$client.engine` is the engine.
+- **`drizzle(engine, config)`** takes a `FirebirdBrowser` (also `memory://` names, and the engine in Node). There are no pools or connection options. `config.lockTimeout` sets how long a writer waits for its turn (below). `config.numericMode` works as node-firebird's option and defaults to `'safe'`. `db.$client.engine` is the engine.
 - **`migrate(db, { migrations })`** takes the SQL as text: a `{ path: sql }` map (Vite's `import.meta.glob`), sorted by file name, or a list of `{ name, sql }`. It records the same names and SHA-256 hashes in the same table as the folder-based `migrate()`, so a database can move between them.
 - **Writers take turns**, as in SQLite and node-firebird's wasm backend. The engine runs on one thread, so a statement waiting for a row lock would never return. So one read-write transaction (or autocommitted write) runs at a time per engine and the others queue. A writer still waiting after `lockTimeout` (default 10 s) fails with a lock conflict (`code: 'ELOCKED'`). That happens, for example, when you write through `db` instead of `tx` inside a transaction. Reads never wait.
 - **Binary values** (`blob()`, binary `uuid()` keys) are `Uint8Array`s instead of `Buffer`s.
@@ -570,7 +570,7 @@ The overhead column is the median of paired differences (each drizzle run minus 
 - Not supported by Firebird, and rejected with a clear error: upserts on `insert … select`, `UPDATE … FROM`, `INTERSECT`/`EXCEPT`, `DISTINCT ON`, `FOR SHARE`, `WITH … INSERT`. NOWAIT is a transaction option (`{ wait: false }`).
 - `RETURNING` on an `UPDATE`/`DELETE` that touches more than one row needs Firebird 5. (Multi-row *inserts* with `returning()` work on every version, since each row is its own statement.)
 - Firebird can't type a bare parameter in a select list (`select ?`, `select name || ?`, `select lower(?)`). Values you write in `` sql`…` `` there are cast for you, from their JavaScript type: a string to `varchar(n) character set utf8`, a whole number to `integer` or `bigint`, others to `double precision`, `boolean`, `timestamp` (a `Date`), `int128` (a `bigint` beyond 64 bits), or `varchar(n) character set octets` (bytes). `null` and `sql.placeholder()` values can't be typed this way: wrap them in `cast(… as …)` yourself. Elsewhere (where, joins, inserts, updates) Firebird takes a parameter's type from what it meets, so nothing is cast there; an expression of two parameters alone, such as `where ? = ?`, still needs a cast.
-- `BIGINT`/`INT128` beyond 2^53 lose precision unless the connection uses node-firebird's `numericMode: 'safe'` or `'string'`.
+- `bigint({ mode: 'number' })` columns are numbers, so values beyond 2^53 lose precision there; use `mode: 'bigint'`. On an attachment or pool you create yourself, set `numericMode: 'safe'` (see [Connecting](#connecting)).
 - drizzle-orm's array operators (`arrayContains`, `arrayContained`, `arrayOverlaps`) are refused with a clear error: Firebird arrays can't be queried in SQL. Other PostgreSQL-only syntax you write in `` sql`…` `` yourself (`::` casts, `jsonb` functions) reaches Firebird unchanged; use `cast(… as …)` and Firebird's functions instead.
 
 ## Development

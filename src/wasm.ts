@@ -20,7 +20,7 @@ export { FirebirdDatabase } from './database.js';
 export type { FirebirdDatabaseWithClient, FirebirdDrizzleConfig } from './database.js';
 export type { FirebirdMigrateOptions, FirebirdMigration } from './migrate-core.js';
 export { FirebirdWasmClient, FirebirdWasmTransaction } from './wasm-client.js';
-export type { FirebirdWasmClientOptions, FirebirdWasmEngine, FirebirdWasmField, FirebirdWasmTransactionHandle } from './wasm-client.js';
+export type { FirebirdNumericMode, FirebirdWasmClientOptions, FirebirdWasmEngine, FirebirdWasmField, FirebirdWasmTransactionHandle } from './wasm-client.js';
 export { FirebirdDialect, FirebirdStatementList } from './dialect.js';
 export type { FirebirdDialectConfig, FirebirdIdentifierCase, FirebirdQuery } from './dialect.js';
 export { FirebirdPreparedQuery, FirebirdSession, FirebirdTransaction } from './session.js';
@@ -113,8 +113,8 @@ export function drizzle(first: any, second?: any): FirebirdDatabaseWithClient<Fi
 	if (!engine || (typeof engine.query !== 'function' && !(engine instanceof FirebirdWasmClient))) {
 		throw new TypeError('drizzle-firebird/wasm: expected a firebird-wasm engine (FirebirdBrowser)');
 	}
-	const { lockTimeout, ...drizzleConfig } = config as FirebirdWasmDrizzleConfig<any>;
-	const client = engine instanceof FirebirdWasmClient ? engine : new FirebirdWasmClient(engine, { lockTimeout });
+	const { lockTimeout, numericMode, ...drizzleConfig } = config as FirebirdWasmDrizzleConfig<any>;
+	const client = engine instanceof FirebirdWasmClient ? engine : new FirebirdWasmClient(engine, { lockTimeout, numericMode });
 	return construct(client as any, drizzleConfig) as any;
 }
 

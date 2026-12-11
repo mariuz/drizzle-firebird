@@ -224,11 +224,11 @@ export async function push(
 	const next = filterSnapshot(await schemaSnapshot(config, options.base ?? process.cwd()), config);
 	return withAttachment(config, async (db) => {
 		const { snapshot: read, major, warnings: readWarnings } = await introspectDatabase(config, db);
-		// triggers, procedures and functions are managed once the schema declares one of the kind:
+		// triggers, procedures, functions and packages are managed once the schema declares one of the kind:
 		// until then push leaves the ones in the database (made by hand or by --custom migrations) alone
 		// the same for domains: without any in the schema, their columns compare by their base types
 		const current = Object.keys(next.domains ?? {}).length ? { ...read } : inlineDomains(read);
-		for (const kind of ['triggers', 'procedures', 'functions'] as const) {
+		for (const kind of ['triggers', 'procedures', 'functions', 'packages'] as const) {
 			if (!Object.keys(next[kind] ?? {}).length) current[kind] = {};
 		}
 		const renames = await resolveRenames(current, next, options);
@@ -238,7 +238,7 @@ export async function push(
 			// the server is known here: version notes that apply are kept, the others dropped
 			...warnings.filter((w) => !(major >= 4 && /needs Firebird 4 or later/.test(w))),
 		];
-		const dropped = statements.filter((x) => /^DROP (TABLE|VIEW|SEQUENCE|TRIGGER|PROCEDURE|FUNCTION) /.test(x)).map((x) => x.split(' ')[2]!.replace(/;$/, ''));
+		const dropped = statements.filter((x) => /^DROP (TABLE|VIEW|SEQUENCE|TRIGGER|PROCEDURE|FUNCTION|PACKAGE) (?!BODY )/.test(x)).map((x) => x.split(' ')[2]!.replace(/;$/, ''));
 		if (dropped.length && !hasFilter(config)) {
 			all.push(`push drops ${dropped.join(', ')}: the schema does not define them. To leave them alone, exclude them with tablesFilter (or schemaFilter) in the config.`);
 		}

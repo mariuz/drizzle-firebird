@@ -38,6 +38,7 @@ import {
 	firebirdDomain,
 	firebirdProcedure,
 	firebirdFunction,
+	firebirdPackage,
 	callFunction,
 	selectProcedure,
 } from '../src/index.js';
@@ -88,7 +89,7 @@ async function apply(statements: string[]) {
 }
 
 /** The database's schemas without its objects: what a test's own objects are created from. */
-const none = (s: FirebirdSnapshot): FirebirdSnapshot => ({ ...s, tables: {}, sequences: {}, views: {}, triggers: {}, procedures: {}, functions: {}, domains: {} });
+const none = (s: FirebirdSnapshot): FirebirdSnapshot => ({ ...s, tables: {}, sequences: {}, views: {}, triggers: {}, procedures: {}, functions: {}, packages: {}, domains: {} });
 
 /** Snapshots without the ids, for comparison. */
 const structure = (s: FirebirdSnapshot) => ({
@@ -100,6 +101,7 @@ const structure = (s: FirebirdSnapshot) => ({
 	triggers: s.triggers ?? {},
 	procedures: s.procedures ?? {},
 	functions: s.functions ?? {},
+	packages: s.packages ?? {},
 	domains: s.domains ?? {},
 });
 
@@ -473,6 +475,91 @@ describe('kit: generate, apply, introspect', () => {
 		expect(Object.keys(after.snapshot.procedures!).filter((k) => k.startsWith('PSQL'))).toEqual([]);
 		expect(Object.keys(after.snapshot.functions!).filter((k) => k.startsWith('PSQL'))).toEqual([]);
 		expect(after.snapshot.tables.PSQL_ITEMS).toBeUndefined();
+	});
+
+	it('creates, changes and drops packages, and the PSQL around them', async (ctx) => {
+		if (browser) ctx.skip();
+		const items = (columns: 'qty' | 'amount') =>
+			firebirdTable('pkg_items', { id: integer('id').primaryKey(), ...(columns === 'qty' ? { qty: integer('qty') } : { amount: integer('amount') }) });
+		const header = (extra = '') => `begin\n  procedure total returns (n integer);\n  function twice(x integer) returns integer;${extra}\nend`;
+		const body = (column: string, factor = 2, extra = '') =>
+			`begin\n  procedure total returns (n integer) as begin select sum(${column}) from pkg_items into n; suspend; end\n  function twice(x integer) returns integer as begin return x * ${factor}; end${extra}\nend`;
+		const util = (h: string, b?: string) => firebirdPackage('pkg_util', { header: h, ...(b !== undefined ? { body: b } : {}) });
+		const caller = firebirdProcedure('pkg_caller', { output: { n: 'integer' }, body: 'begin select n from pkg_util.total into n; suspend; end' });
+		const view = firebirdView('pkg_view', { d: integer('d') }).as(sql`select pkg_util.twice(id) as d from pkg_items`);
+		const before = await introspect(query);
+		const merge = (e: FirebirdSnapshot): FirebirdSnapshot => ({
+			...before.snapshot,
+			tables: { ...before.snapshot.tables, ...e.tables },
+			views: { ...before.snapshot.views, ...e.views },
+			procedures: { ...before.snapshot.procedures, ...e.procedures },
+			packages: { ...before.snapshot.packages, ...e.packages },
+		});
+		const step = async (schema: Record<string, unknown>) => {
+			const next = merge(fromSchema(schema));
+			const { statements } = diffSnapshots((await introspect(query)).snapshot, next);
+			await apply(statements);
+			const read = await introspect(query);
+			expect(structure(read.snapshot)).toEqual(structure(next));
+			expect(diffSnapshots(read.snapshot, next).statements).toEqual([]);
+			return statements;
+		};
+
+		// created: the header before the view, the body before the procedure that calls it
+		// (a procedure compiled while the package has no body fails later with "Statement format outdated")
+		const created = await step({ items: items('qty'), pkg: util(header(), body('qty')), caller, view });
+		const first = (x: string) => x.split('\n')[0]!;
+		expect(created.map(first).filter((x) => /PKG_UTIL|PKG_VIEW|PKG_CALLER/.test(x))).toEqual([
+			'CREATE PACKAGE "PKG_UTIL"',
+			'CREATE VIEW "PKG_VIEW" AS',
+			'CREATE PACKAGE BODY "PKG_UTIL"',
+			'CREATE PROCEDURE "PKG_CALLER"',
+		]);
+		expect((await query('select * from pkg_caller')).length).toBe(1);
+		await query('insert into pkg_items (id, qty) values (1, 20)');
+		await query('insert into pkg_items (id, qty) values (2, 22)');
+		const db = drizzle(attachment);
+		const pkg = util(header());
+		expect((await db.execute(selectProcedure(pkg.procedure('total')))).rows).toEqual([{ N: 42 }]);
+		expect((await db.execute(sql`select ${callFunction(pkg.function('twice'), 21)} as d from rdb$database`)).rows).toEqual([{ D: 42 }]);
+
+		// a new body
+		const recreated = await step({ items: items('qty'), pkg: util(header(), body('qty', 3)), caller, view });
+		expect(recreated.map(first)).toEqual(['RECREATE PACKAGE BODY "PKG_UTIL"']);
+		// a new header: altered, then its body again
+		const extra = '\n  function three returns integer as begin return 3; end';
+		const altered = await step({ items: items('qty'), pkg: util(header('\n  function three returns integer;'), body('qty', 3, extra)), caller, view });
+		expect(altered.map(first)).toEqual(['ALTER PACKAGE "PKG_UTIL"', 'RECREATE PACKAGE BODY "PKG_UTIL"']);
+		expect((await db.execute(sql`select ${callFunction(pkg.function('three'))} as t from rdb$database`)).rows).toEqual([{ T: 3 }]);
+		// the body uses a column that is renamed: dropped first, created last
+		const renamed = diffSnapshots((await introspect(query)).snapshot, merge(fromSchema({ items: items('amount'), pkg: util(header(), body('amount')), caller, view })), {
+			renames: [{ table: 'PKG_ITEMS', from: 'QTY', to: 'AMOUNT' }],
+		}).statements;
+		// (the view reads PKG_ITEMS: rebuilt too)
+		expect(renamed.map(first)).toEqual([
+			'DROP PACKAGE BODY "PKG_UTIL";',
+			'DROP VIEW "PKG_VIEW";',
+			'ALTER TABLE "PKG_ITEMS" ALTER COLUMN "QTY" TO "AMOUNT";',
+			'ALTER PACKAGE "PKG_UTIL"',
+			'CREATE VIEW "PKG_VIEW" AS',
+			'CREATE PACKAGE BODY "PKG_UTIL"',
+		]);
+		await apply(renamed);
+		expect((await db.execute(selectProcedure(caller))).rows).toEqual([{ N: 42 }]);
+
+		// pulled back as firebirdPackage()
+		const { source } = generateSchemaSource((await introspect(query)).snapshot);
+		expect(source).toContain("export const pkgUtil = firebirdPackage('pkg_util', {");
+		const pulled = await load(source);
+		expect(fromSchema(pulled).packages!.PKG_UTIL).toEqual((await introspect(query)).snapshot.packages!.PKG_UTIL);
+
+		// dropped with the view and the procedure that use it
+		const { statements, warnings } = diffSnapshots((await introspect(query)).snapshot, before.snapshot);
+		expect(warnings.join('\n')).toMatch(/Drops package PKG_UTIL/);
+		await apply(statements);
+		const after = await introspect(query);
+		expect(after.snapshot.packages!.PKG_UTIL).toBeUndefined();
+		expect(after.snapshot.tables.PKG_ITEMS).toBeUndefined();
 	});
 
 	it('renames columns used by keys, foreign keys, checks and computed columns', async (ctx) => {

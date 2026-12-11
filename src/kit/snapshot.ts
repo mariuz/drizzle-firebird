@@ -13,7 +13,7 @@ import {
 import { SQL } from 'drizzle-orm/sql';
 import { FirebirdDialect, type FirebirdIdentifierCase } from '../dialect.js';
 import type { Casing } from 'drizzle-orm/utils';
-import { FirebirdFunction, FirebirdProcedure, FirebirdTrigger, isFirebirdDomain, type FirebirdDomain, type FirebirdParameter } from '../schema.js';
+import { FirebirdFunction, FirebirdPackage, FirebirdProcedure, FirebirdTrigger, isFirebirdDomain, type FirebirdDomain, type FirebirdParameter } from '../schema.js';
 
 /*
  * A snapshot is the database structure drizzle-firebird manages, in
@@ -191,6 +191,15 @@ export interface FirebirdFunctionSnapshot {
 	body: string;
 }
 
+export interface FirebirdPackageSnapshot {
+	name: string;
+	schema?: string;
+	/** The header, the PSQL after `AS` (`begin … end`). */
+	header: string;
+	/** The body, the PSQL after `AS`; absent for a package without one. */
+	body?: string;
+}
+
 export interface FirebirdSnapshot {
 	version: '1';
 	dialect: 'firebird';
@@ -211,6 +220,8 @@ export interface FirebirdSnapshot {
 	procedures?: Record<string, FirebirdProcedureSnapshot>;
 	/** Absent in snapshots written before drizzle-firebird 0.12. */
 	functions?: Record<string, FirebirdFunctionSnapshot>;
+	/** Absent in snapshots written before drizzle-firebird 0.12. */
+	packages?: Record<string, FirebirdPackageSnapshot>;
 }
 
 const EVENTS: FirebirdTriggerEvent[] = ['insert', 'update', 'delete'];
@@ -243,11 +254,11 @@ export function normalizeSnapshot(raw: unknown, where = 'snapshot'): FirebirdSna
 	if (Number(s.version) > Number(SNAPSHOT_VERSION)) {
 		throw new Error(`drizzle-firebird kit: ${where} has format ${s.version}, newer than this drizzle-firebird reads (${SNAPSHOT_VERSION}): upgrade drizzle-firebird`);
 	}
-	return { ...s, version: SNAPSHOT_VERSION, schemas: s.schemas ?? [], tables: s.tables ?? {}, sequences: s.sequences ?? {}, views: s.views ?? {}, domains: s.domains ?? {}, triggers: s.triggers ?? {}, procedures: s.procedures ?? {}, functions: s.functions ?? {} } as FirebirdSnapshot;
+	return { ...s, version: SNAPSHOT_VERSION, schemas: s.schemas ?? [], tables: s.tables ?? {}, sequences: s.sequences ?? {}, views: s.views ?? {}, domains: s.domains ?? {}, triggers: s.triggers ?? {}, procedures: s.procedures ?? {}, functions: s.functions ?? {}, packages: s.packages ?? {} } as FirebirdSnapshot;
 }
 
 export function emptySnapshot(): FirebirdSnapshot {
-	return { version: SNAPSHOT_VERSION, dialect: 'firebird', id: EMPTY_SNAPSHOT_ID, prevId: '', schemas: [], tables: {}, sequences: {}, views: {}, domains: {}, triggers: {}, procedures: {}, functions: {} };
+	return { version: SNAPSHOT_VERSION, dialect: 'firebird', id: EMPTY_SNAPSHOT_ID, prevId: '', schemas: [], tables: {}, sequences: {}, views: {}, domains: {}, triggers: {}, procedures: {}, functions: {}, packages: {} };
 }
 
 export function tableKey(table: { name: string; schema?: string }): string {
@@ -486,6 +497,24 @@ export function fromSchema(modules: Record<string, unknown> | Array<Record<strin
 				triggers.push(value); // after the tables, whose names it needs
 				continue;
 			}
+			if (is(value, FirebirdPackage)) {
+				const schemaOption = value.config.schema;
+				const schema = storedSchema(typeof schemaOption === 'string' || schemaOption === undefined ? schemaOption : schemaOption.schemaName);
+				addSchema(schema);
+				const name = stored(value.name);
+				const where = `package ${schema ? `${schema}.` : ''}${name}`;
+				const pkg: FirebirdPackageSnapshot = {
+					name,
+					...(schema ? { schema } : {}),
+					header: body(value.config.header),
+					...(value.config.body !== undefined ? { body: body(value.config.body) } : {}),
+				};
+				if (snapshot.packages![tableKey(pkg)]) throw new Error(`drizzle-firebird kit: ${where} is defined twice`);
+				snapshot.packages![tableKey(pkg)] = pkg;
+				continue;
+			}
+			// a package's routines are the package's
+			if ((is(value, FirebirdProcedure) || is(value, FirebirdFunction)) && value.inPackage) continue;
 			if (is(value, FirebirdProcedure)) {
 				const { where, ...r } = routine('procedure', value);
 				const procedure: FirebirdProcedureSnapshot = {

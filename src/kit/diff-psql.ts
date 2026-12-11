@@ -1,6 +1,7 @@
 import {
 	tableKey,
 	type FirebirdFunctionSnapshot,
+	type FirebirdPackageSnapshot,
 	type FirebirdParameterSnapshot,
 	type FirebirdProcedureSnapshot,
 	type FirebirdSnapshot,
@@ -23,6 +24,16 @@ import {
  * first (their old signature) and their real body last. A routine that a view
  * or another routine created here uses gets its new signature with an empty
  * body before the views, and its real body after them (as isql's extract does).
+ *
+ * Packages: what a package uses is recorded against its body, and what uses
+ * a package's routines against its header. `DROP PACKAGE BODY` frees what
+ * the body used; `ALTER PACKAGE` (a new header) is allowed while others use
+ * the package, but leaves its body to be created again. A procedure or
+ * function compiled while its package has no body fails later with
+ * "Statement format outdated" (views and triggers don't). So headers are
+ * created or altered with the routines' declarations, bodies right after the
+ * views and before the routines' bodies; routines a body calls are declared
+ * (empty) first. A body that uses what changes is dropped first.
  */
 
 const q = (name: string) => `"${name.replace(/"/g, '""')}"`;
@@ -99,17 +110,27 @@ export interface FirebirdPsqlContext {
 	creatingViews: FirebirdViewSnapshot[];
 }
 
-/** Routines dropped: needed before the views are diffed, which rebuild views that read them. */
+/** Routines and packages dropped: needed before the views are diffed, which rebuild views that read them. */
 export function droppedRoutines(prev: FirebirdSnapshot, next: FirebirdSnapshot): Array<{ name: string; schema?: string }> {
 	const after = routines(next);
-	return [...routines(prev)].filter(([key]) => !after.has(key)).map(([, r]) => r.snap);
+	const nextPackages = next.packages ?? {};
+	return [
+		...[...routines(prev)].filter(([key]) => !after.has(key)).map(([, r]) => r.snap),
+		...Object.entries(prev.packages ?? {}).filter(([key]) => !(key in nextPackages)).map(([, p]) => p),
+	];
 }
+
+const packageDDL = (p: FirebirdPackageSnapshot, verb: 'CREATE' | 'ALTER') => `${verb} PACKAGE ${qt(p)}\nAS\n${p.header};`;
+const packageBodyDDL = (p: FirebirdPackageSnapshot, verb: 'CREATE' | 'RECREATE') => `${verb} PACKAGE BODY ${qt(p)}\nAS\n${p.body};`;
 
 export function diffPsql(prev: FirebirdSnapshot, next: FirebirdSnapshot, context: FirebirdPsqlContext, warnings: string[]): FirebirdPsqlDiff {
 	const before = routines(prev);
 	const after = routines(next);
 	const dropped = [...before].filter(([key]) => !after.has(key));
-	const changedNames = [...context.changed, ...dropped.map(([, r]) => r.snap)];
+	const prevPackages = prev.packages ?? {};
+	const nextPackages = next.packages ?? {};
+	const droppedPackages = Object.entries(prevPackages).filter(([key]) => !(key in nextPackages));
+	const changedNames = [...context.changed, ...dropped.map(([, r]) => r.snap), ...droppedPackages.map(([, p]) => p)];
 	const usesChanged = (text: string, self?: string) => changedNames.some((c) => c.name !== self && mentions(text, c.name));
 
 	const result: FirebirdPsqlDiff = {
@@ -137,13 +158,40 @@ export function diffPsql(prev: FirebirdSnapshot, next: FirebirdSnapshot, context
 	}
 	if (dropped.length) warnings.push(`Drops ${dropped.map(([, r]) => `${r.kind.toLowerCase()} ${tableKey(r.snap)}`).join(', ')}.`);
 
+	/* ---- packages ---- */
+	// bodies freed first: dropped with their package, or using what changes
+	const packageBodies: string[] = [];
+	const declarePackages: string[] = [];
+	for (const [, p] of droppedPackages) {
+		if (p.body !== undefined) result.freeRoutines.push(`DROP PACKAGE BODY ${qt(p)};`);
+		result.dropRoutines.push(`DROP PACKAGE ${qt(p)};`);
+	}
+	if (droppedPackages.length) warnings.push(`Drops ${droppedPackages.map(([key]) => `package ${key}`).join(', ')}.`);
+	for (const [key, p] of Object.entries(nextPackages)) {
+		const old = prevPackages[key];
+		if (!old) {
+			declarePackages.push(packageDDL(p, 'CREATE'));
+			if (p.body !== undefined) packageBodies.push(packageBodyDDL(p, 'CREATE'));
+			continue;
+		}
+		const headerChanged = old.header !== p.header;
+		// ALTER PACKAGE leaves the body to be created again: drop it first when it uses what changes
+		const freed = old.body !== undefined && (usesChanged(old.body, old.name) || p.body === undefined);
+		if (freed) result.freeRoutines.push(`DROP PACKAGE BODY ${qt(old)};`);
+		if (headerChanged) declarePackages.push(packageDDL(p, 'ALTER'));
+		if (p.body === undefined) continue;
+		if (freed || old.body === undefined) packageBodies.push(packageBodyDDL(p, 'CREATE'));
+		else if (headerChanged || old.body !== p.body) packageBodies.push(packageBodyDDL(p, 'RECREATE'));
+	}
+
 	const late = new Map<string, Routine>([...created, ...changed, ...dependent]);
 	const lateKeys = [...late.keys()];
 	for (const [key, r] of late) {
 		const name = r.snap.name;
 		const usedHere =
 			context.creatingViews.some((v) => mentions(v.definition, name)) ||
-			lateKeys.some((k) => k !== key && mentions(late.get(k)!.snap.body, name));
+			lateKeys.some((k) => k !== key && mentions(late.get(k)!.snap.body, name)) ||
+			packageBodies.some((b) => mentions(b, name));
 		const isNew = !before.has(key);
 		if (usedHere && (isNew || !sameSignature(before.get(key)!, r))) {
 			result.declareRoutines.push(routineDDL(r, isNew ? 'CREATE' : 'CREATE OR ALTER', stubBody(r)));
@@ -152,6 +200,9 @@ export function diffPsql(prev: FirebirdSnapshot, next: FirebirdSnapshot, context
 			result.routineBodies.push(routineDDL(r, isNew ? 'CREATE' : 'CREATE OR ALTER'));
 		}
 	}
+	// headers before the routines' declarations; bodies before the routines' bodies, which may call them
+	result.declareRoutines.unshift(...declarePackages);
+	result.routineBodies.unshift(...packageBodies);
 
 	/* ---- triggers ---- */
 	const prevTriggers = prev.triggers ?? {};

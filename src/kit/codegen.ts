@@ -328,6 +328,11 @@ export function generateSchemaSource(snapshot: FirebirdSnapshot, options: Firebi
 			`export const ${unique(camel(procedure.name), vars)} = firebirdProcedure(${str(nameOf(procedure.name))}, {\n\t${options.join(',\n\t')},\n});`,
 		);
 	}
+	for (const pkg of Object.values(snapshot.packages ?? {})) {
+		imports.add('firebirdPackage');
+		const options = [...schemaOption(pkg.schema), `header: ${body(pkg.header)}`, ...(pkg.body !== undefined ? [`body: ${body(pkg.body)}`] : [])];
+		blocks.push(`export const ${unique(camel(pkg.name), vars)} = firebirdPackage(${str(nameOf(pkg.name))}, {\n\t${options.join(',\n\t')},\n});`);
+	}
 	for (const trigger of Object.values(snapshot.triggers ?? {})) {
 		const tableVar = tableVars.get(tableKey({ name: trigger.table, schema: trigger.schema }));
 		if (!tableVar) {

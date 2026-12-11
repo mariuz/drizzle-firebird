@@ -4,6 +4,7 @@ import {
 	callFunction,
 	executeProcedure,
 	firebirdFunction,
+	firebirdPackage,
 	firebirdProcedure,
 	firebirdSchema,
 	selectProcedure,
@@ -228,6 +229,15 @@ describe('procedures and functions', () => {
 		expect(render(selectProcedure(addOne, 1)).sql).toBe('select * from "ADD_ONE"(?)');
 		const q = db.select({ doubled: callFunction<number>(twice, users.id) }).from(users).toSQL();
 		expect(q.sql).toBe('select "MATH"."TWICE"("USERS"."ID") from "USERS"');
+	});
+
+	it('runs and calls the routines of a package', () => {
+		const util = firebirdPackage('util', { header: 'begin end' });
+		const sales = firebirdPackage('util', { schema: 'sales', header: 'begin end' });
+		expect(render(selectProcedure(util.procedure('add_one'), 1)).sql).toBe('select * from "UTIL"."ADD_ONE"(?)');
+		expect(render(executeProcedure(sales.procedure('cleanup'))).sql).toBe('execute procedure "SALES"."UTIL"."CLEANUP"');
+		const q = db.select({ doubled: callFunction<number>(util.function('twice'), users.id) }).from(users).toSQL();
+		expect(q.sql).toBe('select "UTIL"."TWICE"("USERS"."ID") from "USERS"');
 	});
 
 	it('refuses other objects', () => {

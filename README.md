@@ -18,7 +18,7 @@ const rows = await db.select().from(users).where(eq(users.id, ann.id)).limit(10)
 ```
 
 > **Status: early (0.x).** The core query builder works and is tested against Firebird 3, 4, 5 and 6 (snapshot), and in-process on [firebird-wasm](#embedded-firebird-in-webassembly-no-server), in Node and [in the browser](#in-the-browser).
-> drizzle-kit (schema diffing and DDL generation) is not supported yet; SQL migrations run with [`migrate()`](#migrations). See [Limitations](#limitations).
+> drizzle-kit has no Firebird dialect; the bundled [`drizzle-firebird` CLI](#generating-migrations-the-drizzle-firebird-cli) does schema diffing (`generate`, `push`, `pull`, `check`) and migrations run with [`migrate()`](#migrations). See [Limitations](#limitations).
 
 ## Install
 

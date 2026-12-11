@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-import { relative } from 'node:path';
+import { relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { parseArgs } from 'node:util';
 import { loadConfig } from './config.js';
-import { check, generate, migrate, pull, push, type FirebirdColumnRename, type FirebirdRenameResolver } from './index.js';
+import { check, drop, exportSql, generate, migrate, pull, push, readJournal, type FirebirdColumnRename, type FirebirdRenameResolver } from './index.js';
 
 const HELP = `drizzle-firebird: migrations and introspection for drizzle-firebird
 
@@ -15,6 +15,8 @@ Commands:
   migrate    apply the migrations that have not run yet
   push       change the database to match the schema directly, without migration files
   check      check the migrations folder, and that the schema has no ungenerated changes
+  export     print the whole schema as SQL
+  drop       remove the latest migration (its SQL, snapshot and journal entry)
 
 Options:
   --config <file>          config file (default: drizzle-firebird.config.ts / .js in the current folder)
@@ -22,11 +24,14 @@ Options:
   --custom                 generate: an empty migration to write by hand
   --rename <t.old=new>     generate, push: column old of table t was renamed to new (repeatable)
   --out <file>             pull: file to write (default: the config's schema file)
-  --force                  push: run without asking
+  --force                  push, drop: run without asking
   -h, --help
 
 When columns of a table were dropped and others added, generate and push ask
 whether any of them are renames (on a terminal; elsewhere, pass --rename).
+
+pull and push manage only the tables, views and sequences that the config's
+tablesFilter and schemaFilter select; push leaves the others alone.
 `;
 
 const rel = (path: string) => relative(process.cwd(), path) || path;
@@ -83,7 +88,8 @@ async function main(argv: string[]): Promise<number> {
 		return command || values.help ? 0 : 1;
 	}
 	const { config, base, file } = await loadConfig(values.config);
-	console.log(`Config: ${rel(file)}`);
+	// export writes SQL to stdout: keep it clean
+	(command === 'export' ? console.error : console.log)(`Config: ${rel(file)}`);
 	const renames = { renames: (values.rename ?? []).map(parseRename), resolveRenames: interactive ? askRenames : undefined };
 
 	switch (command) {
@@ -133,6 +139,29 @@ async function main(argv: string[]): Promise<number> {
 			}
 			if (result.problems.length || result.pending.length) return 1;
 			console.log('Migrations are consistent and up to date with the schema.');
+			return 0;
+		}
+		case 'export': {
+			const result = await exportSql(config, { base });
+			for (const w of result.warnings) console.warn(`warning: ${w}`);
+			if (result.statements.length) process.stdout.write(`${result.statements.join('\n\n')}\n`);
+			return 0;
+		}
+		case 'drop': {
+			const last = readJournal(resolve(base, config.out ?? './drizzle')).entries.at(-1);
+			if (!last) {
+				console.log('There are no migrations.');
+				return 0;
+			}
+			if (!values.force) {
+				if (!interactive) throw new Error('drop deletes migration files: run it on a terminal to confirm, or pass --force');
+				if (!/^y(es)?$/i.test(await ask(`Remove ${last.tag}? It stays applied to databases it ran on. [y/N] `))) {
+					console.log('Nothing was removed.');
+					return 0;
+				}
+			}
+			const result = drop(config, { base });
+			console.log(result.tag ? `Removed ${result.tag} (${result.files.map(rel).join(', ')})` : 'There are no migrations.');
 			return 0;
 		}
 		default:

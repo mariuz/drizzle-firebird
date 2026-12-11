@@ -6,8 +6,10 @@
  *   migrate   apply the migrations folder (same as migrate() from drizzle-firebird)
  *   push      schema → database directly, without migration files
  *   check     migrations folder consistent, and nothing left to generate
+ *   export    the whole schema as SQL
+ *   drop      remove the latest migration
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import * as Firebird from 'node-firebird';
 import { FirebirdDialect } from '../dialect.js';
@@ -16,9 +18,10 @@ import { migrate as migrateFolder } from '../migrator.js';
 import { generateSchemaSource } from './codegen.js';
 import { importModules, schemaFiles, type FirebirdKitConfig } from './config.js';
 import { diffSnapshots, renameCandidates, type FirebirdColumnRename } from './diff.js';
-import { readJournal, readLatestSnapshot, writeMigration } from './files.js';
+import { filterSnapshot, hasFilter } from './filter.js';
+import { journalPath, readJournal, readLatestSnapshot, snapshotPath, writeMigration } from './files.js';
 import { introspect } from './introspect.js';
-import { EMPTY_SNAPSHOT_ID, fromSchema, type FirebirdSnapshot } from './snapshot.js';
+import { EMPTY_SNAPSHOT_ID, emptySnapshot, fromSchema, type FirebirdSnapshot } from './snapshot.js';
 
 export { defineConfig, loadConfig, type FirebirdKitConfig } from './config.js';
 export { generateSchemaSource, type FirebirdCodegenOptions } from './codegen.js';
@@ -31,6 +34,7 @@ export {
 	type FirebirdDiffOptions,
 } from './diff.js';
 export { readJournal, readLatestSnapshot, writeMigration, type FirebirdJournal } from './files.js';
+export { filterSnapshot, matcher, type FirebirdObjectFilter } from './filter.js';
 export { introspect, type FirebirdIntrospectionQuery, type FirebirdIntrospection } from './introspect.js';
 export * from './snapshot.js';
 
@@ -125,8 +129,12 @@ function connectionOptions(config: FirebirdKitConfig): Firebird.Options {
 	return { blobAsText: true, ...options };
 }
 
+/** The database's structure, only the objects the config's filters select. */
 async function introspectDatabase(config: FirebirdKitConfig, db: Firebird.Database) {
-	return introspect((text) => db.queryAsync(text) as Promise<Array<Record<string, unknown>>>, { exclude: [storedMigrationsTable(config)] });
+	const result = await introspect((text) => db.queryAsync(text) as Promise<Array<Record<string, unknown>>>, {
+		exclude: [storedMigrationsTable(config)],
+	});
+	return { ...result, snapshot: filterSnapshot(result.snapshot, config) };
 }
 
 async function withAttachment<T>(config: FirebirdKitConfig, work: (db: Firebird.Database) => Promise<T>): Promise<T> {
@@ -203,7 +211,8 @@ export async function push(
 	config: FirebirdKitConfig,
 	options: { base?: string; confirm?: (statements: string[], warnings: string[]) => boolean | Promise<boolean> } & FirebirdDiffRequest = {},
 ): Promise<PushResult> {
-	const next = await schemaSnapshot(config, options.base ?? process.cwd());
+	// objects the filters leave out are neither created nor dropped
+	const next = filterSnapshot(await schemaSnapshot(config, options.base ?? process.cwd()), config);
 	return withAttachment(config, async (db) => {
 		const { snapshot: current, major, warnings: readWarnings } = await introspectDatabase(config, db);
 		const renames = await resolveRenames(current, next, options);
@@ -213,6 +222,10 @@ export async function push(
 			// the server is known here: version notes that apply are kept, the others dropped
 			...warnings.filter((w) => !(major >= 4 && /needs Firebird 4 or later/.test(w))),
 		];
+		const dropped = statements.filter((x) => /^DROP (TABLE|VIEW|SEQUENCE) /.test(x)).map((x) => x.split(' ')[2]!.replace(/;$/, ''));
+		if (dropped.length && !hasFilter(config)) {
+			all.push(`push drops ${dropped.join(', ')}: the schema does not define them. To leave them alone, exclude them with tablesFilter (or schemaFilter) in the config.`);
+		}
 		if (!statements.length || (options.confirm && !(await options.confirm(statements, all)))) {
 			return { statements, warnings: all, applied: false };
 		}
@@ -258,4 +271,36 @@ export async function check(config: FirebirdKitConfig, options: { base?: string 
 		pending = diffSnapshots(readLatestSnapshot(out), await schemaSnapshot(config, base)).statements;
 	}
 	return { problems, pending };
+}
+
+export interface ExportResult {
+	statements: string[];
+	warnings: string[];
+}
+
+/** The whole schema as SQL: what a first migration would hold. */
+export async function exportSql(config: FirebirdKitConfig, options: { base?: string } = {}): Promise<ExportResult> {
+	return diffSnapshots(emptySnapshot(), await schemaSnapshot(config, options.base ?? process.cwd()));
+}
+
+export interface DropResult {
+	/** The migration removed; undefined when there was none. */
+	tag?: string;
+	files: string[];
+}
+
+/**
+ * Remove the latest migration: its SQL, its snapshot and its journal entry.
+ * Only the latest, so the snapshot chain stays whole. A database it was
+ * applied to keeps the changes and the row in the migrations table.
+ */
+export function drop(config: FirebirdKitConfig, options: { base?: string } = {}): DropResult {
+	const out = outDir(config, options.base ?? process.cwd());
+	const journal = readJournal(out);
+	const last = journal.entries.pop();
+	if (!last) return { files: [] };
+	const files = [join(out, `${last.tag}.sql`), snapshotPath(out, last.idx)].filter((f) => existsSync(f));
+	writeFileSync(journalPath(out), `${JSON.stringify(journal, null, 2)}\n`);
+	for (const f of files) unlinkSync(f);
+	return { tag: last.tag, files };
 }

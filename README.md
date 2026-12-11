@@ -247,7 +247,33 @@ await db.select({ doubled: callFunction(twice, users.id) }).from(users);
   - a routine that a new view or routine needs is declared with an empty body before the views and gets its body after them, as isql's extract does.
 
   A changed trigger or routine becomes `CREATE OR ALTER`.
-- **push** manages each kind (triggers, procedures, functions) once the schema declares one of it. Until then it leaves the ones in the database alone, such as those made by `--custom` migrations. Package routines and legacy UDFs aren't read.
+- **push** manages each kind (triggers, procedures, functions, packages) once the schema declares one of it. Until then it leaves the ones in the database alone, such as those made by `--custom` migrations. Legacy UDFs aren't read.
+
+### Packages
+
+A package (Firebird 3+) groups procedures and functions behind a header. Give the header and the body as the PSQL after `AS`, as Firebird stores them:
+
+```ts
+import { callFunction, firebirdPackage, selectProcedure } from 'drizzle-firebird';
+
+export const util = firebirdPackage('util', {
+  header: `begin
+    procedure user_count returns (n integer);
+    function twice(x integer) returns bigint;
+  end`,
+  body: `begin
+    procedure user_count returns (n integer) as begin select count(*) from users into :n; suspend; end
+    function twice(x integer) returns bigint as begin return x * 2; end
+  end`,
+});
+
+await db.execute(selectProcedure(util.procedure('user_count')));   // select * from "UTIL"."USER_COUNT"
+await db.select({ doubled: callFunction(util.function('twice'), users.id) }).from(users);
+```
+
+- **`body`** is optional: without it the package has a header only, and its routines can't run yet. Private routines go in the body alone.
+- **Firebird 6 schemas:** `schema: firebirdSchema('sales')` (or `'sales'`); calls become `"SALES"."UTIL"."TWICE"(…)`.
+- **In migrations:** a new package's header is created before the views and routines that call it, and its body before the routines' bodies. A changed header becomes `ALTER PACKAGE` followed by `RECREATE PACKAGE BODY`, since Firebird leaves the old body unusable; a changed body alone becomes `RECREATE PACKAGE BODY`. Firebird records what a package uses against its body, so a body that uses a column being dropped or renamed, or a routine being dropped, is dropped first (`DROP PACKAGE BODY`) and created last. A dropped package is dropped after the views, routines and triggers that call it are rebuilt or dropped.
 
 ### Identifier case
 
@@ -470,7 +496,7 @@ npx drizzle-firebird up                          # rewrite older snapshots in th
 npx drizzle-firebird studio                      # browse and edit the database in a local web UI
 ```
 
-- **generate** compares your schema with the snapshot of the last migration (`drizzle/meta/*.json`) and writes the DDL in drizzle-kit's layout. It prints warnings for anything that can lose data; read the SQL before you apply it. `--custom` writes an empty migration to fill in by hand (data fixes, packages, anything else). It covers:
+- **generate** compares your schema with the snapshot of the last migration (`drizzle/meta/*.json`) and writes the DDL in drizzle-kit's layout. It prints warnings for anything that can lose data; read the SQL before you apply it. `--custom` writes an empty migration to fill in by hand (data fixes, anything else). It covers:
   - tables, and Firebird 6 schemas
   - columns: type, `NOT NULL`, default
   - identity columns, with `startWith` / `increment`
@@ -479,12 +505,12 @@ npx drizzle-firebird studio                      # browse and edit the database 
   - indexes: descending, partial on Firebird 5, and expression indexes (`` index('users_email_lower').on(sql`lower(${t.email})`) ``, with a trailing `desc` inside the `sql` for a descending one)
   - [views and sequences](#views-and-sequences). A changed view is dropped and recreated, together with the views that read it. Firebird won't drop or rename a column while a view uses it, so views on a table whose columns are dropped, renamed or retyped are recreated around the change. A sequence's increment can be changed; a changed `startWith` is reported, not generated.
   - [domains](#domains)
-  - [triggers, procedures and functions](#triggers-procedures-and-functions), ordered around the table and view changes that Firebird would otherwise refuse
+  - [triggers, procedures, functions](#triggers-procedures-and-functions) and [packages](#packages), ordered around the table and view changes that Firebird would otherwise refuse
 - **Renamed columns:** when a table loses some columns and gains others, the CLI asks whether any were renamed. Off a terminal, pass `--rename users.name=full_name` (repeatable). A rename becomes `ALTER COLUMN … TO …`, so the data stays. Firebird won't rename a column that a key, foreign key, check or computed column uses, so those are dropped before the rename and recreated after it. Firebird can't rename tables: a renamed table is generated as a drop and a create, with a warning.
 - **Identity changes:** switching between `ALWAYS` and `BY DEFAULT`, changing `INCREMENT BY`, or removing the identity uses Firebird 4 syntax. Turning an existing column into an identity column isn't possible in Firebird, so it's reported, not generated. On Firebird 3, `START WITH n` starts the counter at n + 1.
-- **pull** reads the system tables (tables, views, sequences, domains, triggers, procedures and functions) and writes the schema module (the config's `schema` file, or `--out`). When the migrations folder is empty, it also records a baseline, so the next `generate` holds only what you change after that.
+- **pull** reads the system tables (tables, views, sequences, domains, triggers, procedures, functions and packages) and writes the schema module (the config's `schema` file, or `--out`). When the migrations folder is empty, it also records a baseline, so the next `generate` holds only what you change after that.
 - **push** compares the schema with the database itself, shows the statements and asks before running them (`--force` skips the question). Use it for prototypes and local databases; it writes no migration files. drizzle-kit's `strict` and `verbose` options work the other way around here: both are on unless the config turns them off. With `strict: false`, push runs without asking unless a statement drops a table, a column or a sequence. With `verbose: false`, it prints the number of statements and only the ones that lose data. `--strict` and `--verbose` turn them back on for one run. In code, `push`'s `confirm` callback gets those statements as `dataLoss`.
-- **tablesFilter / schemaFilter** limit `pull` and `push` to some of the database, as in drizzle-kit. Each takes globs (`*`, `?`), matched without regard to case against the stored name (procedures and functions by their name, triggers by their table's), and a pattern that starts with `!` excludes. With only exclusions, everything else is included. `push` creates, changes and drops only the objects selected, so a database shared with other applications keeps their tables. Without filters, `push` drops every table, view and sequence the schema doesn't define (it shows the statements first). Objects outside any schema count as schema `PUBLIC`; a schema that still holds objects left out by the filters is never dropped.
+- **tablesFilter / schemaFilter** limit `pull` and `push` to some of the database, as in drizzle-kit. Each takes globs (`*`, `?`), matched without regard to case against the stored name (procedures, functions and packages by their name, triggers by their table's), and a pattern that starts with `!` excludes. With only exclusions, everything else is included. `push` creates, changes and drops only the objects selected, so a database shared with other applications keeps their tables. Without filters, `push` drops every table, view and sequence the schema doesn't define (it shows the statements first). Objects outside any schema count as schema `PUBLIC`; a schema that still holds objects left out by the filters is never dropped.
 - **check** verifies the journal, the SQL files and the snapshot chain, which catches migrations generated on two branches. It also fails when the schema has changes that no migration holds yet, which is useful in CI.
 - **export** prints the DDL that creates the whole schema (what a first migration would hold) to stdout, for review or for setting up a database without the migrations table.
 - **up** rewrites the snapshots in `meta/` in the format this drizzle-firebird writes. Each release reads older snapshots as they are, so this is optional; it gives the files one shape. A snapshot written by a newer drizzle-firebird is refused (by `generate`, `check` and `up`) rather than misread.
@@ -540,7 +566,7 @@ The overhead column is the median of paired differences (each drizzle run minus 
 
 ## Limitations
 
-- **No drizzle-kit.** drizzle-kit has no Firebird dialect; use the [`drizzle-firebird` CLI](#generating-migrations-the-drizzle-firebird-cli) instead. Packages go in `--custom` migrations.
+- **No drizzle-kit.** drizzle-kit has no Firebird dialect; use the [`drizzle-firebird` CLI](#generating-migrations-the-drizzle-firebird-cli) instead.
 - Not supported by Firebird, and rejected with a clear error: upserts on `insert … select`, `UPDATE … FROM`, `INTERSECT`/`EXCEPT`, `DISTINCT ON`, `FOR SHARE`, `WITH … INSERT`. NOWAIT is a transaction option (`{ wait: false }`).
 - `RETURNING` on an `UPDATE`/`DELETE` that touches more than one row needs Firebird 5. (Multi-row *inserts* with `returning()` work on every version, since each row is its own statement.)
 - Untyped parameters in a select list (`select ? from …`) fail with "Data type unknown"; wrap them in `cast(… as …)`.

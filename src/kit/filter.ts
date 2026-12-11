@@ -8,7 +8,7 @@ import type { FirebirdSnapshot } from './snapshot.js';
 
 export interface FirebirdObjectFilter {
 	/**
-	 * Names of the tables, views, sequences, procedures and functions to
+	 * Names of the tables, views, sequences, procedures, functions and packages to
 	 * manage (a trigger goes with its table): globs (`*`, `?`),
 	 * matched case-insensitively against the name as stored. A pattern that
 	 * starts with `!` excludes. With only exclusions, everything else is in.
@@ -61,6 +61,7 @@ export function filterSnapshot(snapshot: FirebirdSnapshot, filter: FirebirdObjec
 	const domains = Object.fromEntries(Object.entries(snapshot.domains ?? {}).filter(([, d]) => schemaIn(d.schema ?? 'PUBLIC')));
 	const procedures = pick(snapshot.procedures);
 	const functions = pick(snapshot.functions);
+	const packages = pick(snapshot.packages);
 	const triggers = Object.fromEntries(
 		Object.entries(snapshot.triggers ?? {}).filter(([, t]) => {
 			const kept = schemaIn(t.schema ?? 'PUBLIC') && nameIn(t.table);
@@ -78,5 +79,6 @@ export function filterSnapshot(snapshot: FirebirdSnapshot, filter: FirebirdObjec
 		triggers,
 		procedures,
 		functions,
+		packages,
 	};
 }

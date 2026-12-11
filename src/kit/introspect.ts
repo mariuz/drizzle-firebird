@@ -6,6 +6,7 @@ import {
 	tableKey,
 	triggerEvents,
 	type FirebirdFunctionSnapshot,
+	type FirebirdPackageSnapshot,
 	type FirebirdParameterSnapshot,
 	type FirebirdProcedureSnapshot,
 	type FirebirdReferentialAction,
@@ -498,6 +499,24 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 		const p = parameter(r, `function ${fn.name}`);
 		if (num(r.ARGUMENT_POSITION) === fn.returnArgument) fn.returns = p.type;
 		else fn.input.push(p);
+	}
+
+	/* ---- packages ---- */
+	for (const r of await query(
+		`select trim(p.rdb$package_name) as NAME, p.rdb$package_header_source as HEADER, p.rdb$package_body_source as BODY${s('p')}
+		 from rdb$packages p where coalesce(p.rdb$system_flag, 0) = 0 order by p.rdb$package_name`,
+	)) {
+		const name = str(r.NAME)!;
+		if (exclude.has(name)) continue;
+		const header = str(r.HEADER);
+		if (!header) {
+			warnings.push(`package ${name}: its source is not stored; left out`);
+			continue;
+		}
+		const schema = routineSchema(r);
+		const body = str(r.BODY);
+		const pkg: FirebirdPackageSnapshot = { name, ...(schema ? { schema } : {}), header: psql(header), ...(body ? { body: psql(body) } : {}) };
+		snapshot.packages![tableKey(pkg)] = pkg;
 	}
 
 	for (const table of tables.values()) snapshot.tables[tableKey(table)] = table;

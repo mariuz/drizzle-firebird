@@ -132,22 +132,78 @@ export interface FirebirdFunctionConfig extends FirebirdRoutineConfig {
 	deterministic?: boolean;
 }
 
-/** A stored procedure: see firebirdProcedure(). */
+/** A stored procedure: see firebirdProcedure(), or a package's procedure(). */
 export class FirebirdProcedure {
 	static readonly [entityKind]: string = 'FirebirdProcedure';
 	constructor(
 		readonly name: string,
 		readonly config: FirebirdProcedureConfig,
+		/** The package it is declared in: then the kit leaves it to the package. */
+		readonly inPackage?: FirebirdPackage,
 	) {}
 }
 
-/** A PSQL function (Firebird 3+): see firebirdFunction(). */
+/** A PSQL function (Firebird 3+): see firebirdFunction(), or a package's function(). */
 export class FirebirdFunction {
 	static readonly [entityKind]: string = 'FirebirdFunction';
 	constructor(
 		readonly name: string,
 		readonly config: FirebirdFunctionConfig,
+		/** The package it is declared in: then the kit leaves it to the package. */
+		readonly inPackage?: FirebirdPackage,
 	) {}
+}
+
+export interface FirebirdPackageConfig {
+	/** Firebird 6 schema: a firebirdSchema() or its name. */
+	schema?: PgSchema | string;
+	/** The package header, the PSQL after `AS`: `begin` and the declarations of its public procedures and functions, then `end`. */
+	header: string | SQL;
+	/** The package body, the PSQL after `AS`: `begin` and the routines' implementations (and private ones), then `end`. */
+	body?: string | SQL;
+}
+
+/** A package (Firebird 3+): see firebirdPackage(). */
+export class FirebirdPackage {
+	static readonly [entityKind]: string = 'FirebirdPackage';
+	constructor(
+		readonly name: string,
+		readonly config: FirebirdPackageConfig,
+	) {}
+
+	/** One of the package's procedures, for executeProcedure() and selectProcedure(). */
+	procedure(name: string): FirebirdProcedure {
+		return new FirebirdProcedure(name, { schema: this.config.schema, body: '' }, this);
+	}
+
+	/** One of the package's functions, for callFunction(). */
+	function(name: string): FirebirdFunction {
+		return new FirebirdFunction(name, { schema: this.config.schema, returns: '', body: '' }, this);
+	}
+}
+
+/**
+ * A package (Firebird 3+), created and kept up to date by the kit. `header`
+ * declares the public routines, `body` implements them; both are the PSQL
+ * after `AS`, as Firebird stores them:
+ *
+ * ```ts
+ * export const util = firebirdPackage('util', {
+ *   header: `begin
+ *     procedure add_one(x integer) returns (y integer);
+ *     function twice(x integer) returns bigint;
+ *   end`,
+ *   body: `begin
+ *     procedure add_one(x integer) returns (y integer) as begin y = x + 1; suspend; end
+ *     function twice(x integer) returns bigint as begin return x * 2; end
+ *   end`,
+ * });
+ * await db.execute(selectProcedure(util.procedure('add_one'), 41)); // [{ Y: 42 }]
+ * await db.select({ doubled: callFunction(util.function('twice'), users.id) }).from(users);
+ * ```
+ */
+export function firebirdPackage(name: string, config: FirebirdPackageConfig): FirebirdPackage {
+	return new FirebirdPackage(name, config);
 }
 
 /**
@@ -182,7 +238,8 @@ export function firebirdFunction(name: string, config: FirebirdFunctionConfig): 
 function routineName(routine: FirebirdProcedure | FirebirdFunction): SQL {
 	const schema = routine.config.schema;
 	const schemaName = schema === undefined ? undefined : typeof schema === 'string' ? schema : schema.schemaName;
-	return schemaName ? sql`${sql.identifier(schemaName)}.${sql.identifier(routine.name)}` : sql`${sql.identifier(routine.name)}`;
+	const parts = [schemaName, routine.inPackage?.name, routine.name].filter((p): p is string => !!p);
+	return sql.join(parts.map((p) => sql.identifier(p)), sql`.`);
 }
 
 function argumentList(args: unknown[]): SQL {

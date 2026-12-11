@@ -116,7 +116,7 @@ async function main(argv: string[]): Promise<number> {
 			const result = await pull(config, { base, file: values.out });
 			for (const w of result.warnings) console.warn(`warning: ${w}`);
 			const count = (n: number, what: string) => `${n} ${what}${n === 1 ? '' : 's'}`;
-			const { tables, views = {}, sequences = {}, domains = {}, triggers = {}, procedures = {}, functions = {} } = result.snapshot;
+			const { tables, views = {}, sequences = {}, domains = {}, triggers = {}, procedures = {}, functions = {}, packages = {} } = result.snapshot;
 			const counts = [
 				count(Object.keys(tables).length, 'table'),
 				count(Object.keys(views).length, 'view'),
@@ -125,6 +125,7 @@ async function main(argv: string[]): Promise<number> {
 				...(Object.keys(triggers).length ? [count(Object.keys(triggers).length, 'trigger')] : []),
 				...(Object.keys(procedures).length ? [count(Object.keys(procedures).length, 'procedure')] : []),
 				...(Object.keys(functions).length ? [count(Object.keys(functions).length, 'function')] : []),
+				...(Object.keys(packages).length ? [count(Object.keys(packages).length, 'package')] : []),
 			];
 			console.log(`Wrote ${rel(result.file)} (${counts.join(', ')})`);
 			return 0;

@@ -24,6 +24,7 @@ import {
 	uuid,
 	varchar,
 } from '../src/index.js';
+import { FirebirdDialect } from '../src/dialect.js';
 
 const users = firebirdTable('users', {
 	id: integer('id').primaryKey(),
@@ -219,7 +220,7 @@ describe('procedures and functions', () => {
 	const addOne = firebirdProcedure('add_one', { input: { x: 'integer' }, output: { y: 'integer' }, body: 'begin y = x + 1; suspend; end' });
 	const noArgs = firebirdProcedure('cleanup', { body: 'begin end' });
 	const twice = firebirdFunction('twice', { schema: firebirdSchema('math'), input: { x: 'integer' }, returns: 'bigint', body: 'begin return x * 2; end' });
-	const render = (q: ReturnType<typeof sql>) => db.dialect.sqlToQuery(q);
+	const render = (q: ReturnType<typeof sql>) => new FirebirdDialect().sqlToQuery(q);
 
 	it('runs, selects from and calls them', () => {
 		expect(render(executeProcedure(addOne, 41))).toMatchObject({ sql: 'execute procedure "ADD_ONE"(?)', params: [41] });

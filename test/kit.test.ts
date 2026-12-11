@@ -355,7 +355,7 @@ describe('kit: generate, apply, introspect', () => {
 		expect(at('DROP TRIGGER "AUTHORS_BIU"')).toBeLessThan(rename);
 		expect(statements[at('CREATE OR ALTER PROCEDURE "AUTHOR_BIOS"')]).toMatch(/AS\nBEGIN\n {2}SUSPEND;\nEND;$/);
 		expect(at('CREATE OR ALTER PROCEDURE "AUTHOR_BIOS"')).toBeLessThan(rename);
-		expect(statements.findLastIndex((x: string) => x.startsWith('CREATE OR ALTER PROCEDURE "AUTHOR_BIOS"'))).toBeGreaterThan(rename);
+		expect(statements.map((x) => x.startsWith('CREATE OR ALTER PROCEDURE "AUTHOR_BIOS"')).lastIndexOf(true)).toBeGreaterThan(rename);
 		expect(at('CREATE TRIGGER "AUTHORS_BIU"')).toBeGreaterThan(rename);
 		expect(statements.some((x) => /FUNCTION "TWICE"/.test(x))).toBe(false);
 		expect(warnings.join('\n')).not.toMatch(/drop \+ add/);

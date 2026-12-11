@@ -1,0 +1,77 @@
+name: Publish to npm
+
+# Publishing a GitHub release for a tag vX.Y.Z publishes that version to npm.
+# Authentication is npm trusted publishing (OIDC): no npm token is stored in
+# GitHub. npm checks that the publish comes from this repository and this
+# workflow file, and adds a provenance statement to the package.
+# Run it by hand with a tag to publish a release made before this workflow.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to publish, e.g. v0.11.0
+        required: true
+
+permissions:
+  contents: read
+  id-token: write # for npm trusted publishing and provenance
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: npm
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@^11.5.1
+      - name: Check the tag matches package.json
+        id: version
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::Tag $TAG does not match package.json version $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if npm view "drizzle-firebird@$version" version >/dev/null 2>&1; then
+            echo "::notice::drizzle-firebird@$version is already on npm, nothing to publish"
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.version.outputs.published != 'true'
+        run: npm ci
+      - if: steps.version.outputs.published != 'true'
+        run: npm run typecheck
+      - if: steps.version.outputs.published != 'true'
+        run: npm run build
+      - if: steps.version.outputs.published != 'true'
+        run: npm run test:package
+      # The whole suite in-process on firebird-wasm: no Firebird server needed.
+      # CI on main has already run it against Firebird 3 to 6.
+      - if: steps.version.outputs.published != 'true'
+        run: npm test
+        env:
+          FIREBIRD_WASM: '1'
+      - name: npm publish
+        if: steps.version.outputs.published != 'true'
+        run: |
+          # Pre-releases (e.g. v1.0.0-beta.1) go to the "next" dist-tag, not "latest".
+          if [ "${{ github.event.release.prerelease }}" = "true" ] || [[ "$TAG" == *-* ]]; then
+            npm publish --tag next
+          else
+            npm publish
+          fi

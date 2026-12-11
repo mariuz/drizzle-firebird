@@ -304,6 +304,7 @@ export function generateSchemaSource(snapshot: FirebirdSnapshot, options: Firebi
 		`{ ${list.map((p) => `${key(nameOf(p.name))}: ${parameterValue(p)}`).join(', ')} }`;
 	const body = (text: string) => `\`${tpl(text)}\``;
 	const schemaOption = (schema: string | undefined) => (schema ? [`schema: ${schemaVars.get(schema)}`] : []);
+	const securityOption = (o: { sqlSecurity?: string }) => (o.sqlSecurity ? [`sqlSecurity: ${str(o.sqlSecurity)}`] : []);
 
 	for (const fn of Object.values(snapshot.functions ?? {})) {
 		imports.add('firebirdFunction');
@@ -312,6 +313,7 @@ export function generateSchemaSource(snapshot: FirebirdSnapshot, options: Firebi
 			...(fn.input.length ? [`input: ${parameters(fn.input)}`] : []),
 			`returns: ${str(fn.returns.toLowerCase())}`,
 			...(fn.deterministic ? ['deterministic: true'] : []),
+			...securityOption(fn),
 			`body: ${body(fn.body)}`,
 		];
 		blocks.push(`export const ${unique(camel(fn.name), vars)} = firebirdFunction(${str(nameOf(fn.name))}, {\n\t${options.join(',\n\t')},\n});`);
@@ -322,6 +324,7 @@ export function generateSchemaSource(snapshot: FirebirdSnapshot, options: Firebi
 			...schemaOption(procedure.schema),
 			...(procedure.input.length ? [`input: ${parameters(procedure.input)}`] : []),
 			...(procedure.output.length ? [`output: ${parameters(procedure.output)}`] : []),
+			...securityOption(procedure),
 			`body: ${body(procedure.body)}`,
 		];
 		blocks.push(
@@ -330,7 +333,7 @@ export function generateSchemaSource(snapshot: FirebirdSnapshot, options: Firebi
 	}
 	for (const pkg of Object.values(snapshot.packages ?? {})) {
 		imports.add('firebirdPackage');
-		const options = [...schemaOption(pkg.schema), `header: ${body(pkg.header)}`, ...(pkg.body !== undefined ? [`body: ${body(pkg.body)}`] : [])];
+		const options = [...schemaOption(pkg.schema), ...securityOption(pkg), `header: ${body(pkg.header)}`, ...(pkg.body !== undefined ? [`body: ${body(pkg.body)}`] : [])];
 		blocks.push(`export const ${unique(camel(pkg.name), vars)} = firebirdPackage(${str(nameOf(pkg.name))}, {\n\t${options.join(',\n\t')},\n});`);
 	}
 	for (const trigger of Object.values(snapshot.triggers ?? {})) {
@@ -347,6 +350,7 @@ export function generateSchemaSource(snapshot: FirebirdSnapshot, options: Firebi
 			`events: ${events}`,
 			...(trigger.position ? [`position: ${trigger.position}`] : []),
 			...(trigger.active ? [] : ['active: false']),
+			...securityOption(trigger),
 			`body: ${body(trigger.body)}`,
 		];
 		blocks.push(`export const ${unique(camel(trigger.name), vars)} = firebirdTrigger(${str(nameOf(trigger.name))}, {\n\t${options.join(',\n\t')},\n});`);

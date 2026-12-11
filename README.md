@@ -240,6 +240,7 @@ await db.select({ doubled: callFunction(twice, users.id) }).from(users);
 ```
 
 - **`body`** is the PSQL after `AS`: optional `declare variable …;` lines, then `begin … end`. It's a string or `` sql`…` ``, and it's compared with what Firebird stores, so keep it as written.
+- **`sqlSecurity`** (Firebird 4+): `'definer'` runs the trigger or routine with its owner's privileges, `'invoker'` with the caller's. Left out, the database's default applies. `pull` reads it, and a change becomes `CREATE OR ALTER` (plus `ALTER TRIGGER … DROP SQL SECURITY` when a trigger's is removed).
 - **Firebird 6 schemas:** a trigger goes in its table's schema. Procedures and functions take `schema: firebirdSchema('sales')` (or `'sales'`).
 - **In migrations**, Firebird won't drop or rename a column that a trigger or routine uses, and won't drop a routine that something still calls. So `generate` and `push` order the statements around that:
   - triggers that use what changes are dropped first and created last;
@@ -272,6 +273,7 @@ await db.select({ doubled: callFunction(util.function('twice'), users.id) }).fro
 ```
 
 - **`body`** is optional: without it the package has a header only, and its routines can't run yet. Private routines go in the body alone.
+- **`sqlSecurity`** (Firebird 4+): `'definer'` or `'invoker'`, for all of the package's routines (they can't set their own). Changing it alters the package, then recreates its body.
 - **Firebird 6 schemas:** `schema: firebirdSchema('sales')` (or `'sales'`); calls become `"SALES"."UTIL"."TWICE"(…)`.
 - **In migrations:** a new package's header is created before the views and routines that call it, and its body before the routines' bodies. A changed header becomes `ALTER PACKAGE` followed by `RECREATE PACKAGE BODY`, since Firebird leaves the old body unusable; a changed body alone becomes `RECREATE PACKAGE BODY`. Firebird records what a package uses against its body, so a body that uses a column being dropped or renamed, or a routine being dropped, is dropped first (`DROP PACKAGE BODY`) and created last. A dropped package is dropped after the views, routines and triggers that call it are rebuilt or dropped.
 

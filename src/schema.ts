@@ -72,6 +72,13 @@ export function nextValue(sequence: PgSequence): SQL<number> {
 
 export type FirebirdTriggerEvent = 'insert' | 'update' | 'delete';
 
+/**
+ * `SQL SECURITY` (Firebird 4+): whose privileges the PSQL runs with: its
+ * owner's (`'definer'`) or the caller's (`'invoker'`). Left out, the
+ * database's default applies (invoker, unless changed).
+ */
+export type FirebirdSqlSecurity = 'definer' | 'invoker';
+
 export interface FirebirdTriggerConfig {
 	/** The table the trigger is on (its schema is the trigger's). */
 	table: PgTable;
@@ -82,6 +89,8 @@ export interface FirebirdTriggerConfig {
 	position?: number;
 	/** INACTIVE when false. Default true. */
 	active?: boolean;
+	/** SQL SECURITY (Firebird 4+). */
+	sqlSecurity?: FirebirdSqlSecurity;
 	/** The PSQL after `AS`: optional declarations, then `begin … end`. */
 	body: string | SQL;
 }
@@ -117,6 +126,8 @@ interface FirebirdRoutineConfig {
 	schema?: PgSchema | string;
 	/** Input parameters, in order. */
 	input?: Record<string, FirebirdParameter>;
+	/** SQL SECURITY (Firebird 4+). */
+	sqlSecurity?: FirebirdSqlSecurity;
 	/** The PSQL after `AS`: optional declarations, then `begin … end`. */
 	body: string | SQL;
 }
@@ -159,6 +170,8 @@ export interface FirebirdPackageConfig {
 	schema?: PgSchema | string;
 	/** The package header, the PSQL after `AS`: `begin` and the declarations of its public procedures and functions, then `end`. */
 	header: string | SQL;
+	/** SQL SECURITY (Firebird 4+), for all the package's routines. */
+	sqlSecurity?: FirebirdSqlSecurity;
 	/** The package body, the PSQL after `AS`: `begin` and the routines' implementations (and private ones), then `end`. */
 	body?: string | SQL;
 }

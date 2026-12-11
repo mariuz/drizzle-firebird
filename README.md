@@ -318,7 +318,7 @@ await byName.execute({ name: 'Ann' });
 const { rows, rowCount } = await db.execute(sql`select count(*) as total from ${users}`);
 ```
 
-`ilike` does not exist in Firebird. Use the helpers exported by this package instead of drizzle's:
+Firebird has no `ILIKE`. drizzle-orm's own `ilike()` and `notIlike()` still work: drizzle-firebird writes them as `lower(…) like lower(…)` (and `not like`), in subqueries, views and raw `` sql`${a} ilike ${b}` `` too. The same helpers are exported by this package, along with Firebird's own operators:
 
 ```ts
 import { ilike, notIlike, containing, startingWith } from 'drizzle-firebird';
@@ -571,7 +571,7 @@ The overhead column is the median of paired differences (each drizzle run minus 
 - `RETURNING` on an `UPDATE`/`DELETE` that touches more than one row needs Firebird 5. (Multi-row *inserts* with `returning()` work on every version, since each row is its own statement.)
 - Untyped parameters in a select list (`select ? from …`) fail with "Data type unknown"; wrap them in `cast(… as …)`.
 - `BIGINT`/`INT128` beyond 2^53 lose precision unless the connection uses node-firebird's `numericMode: 'safe'` or `'string'`.
-- Use drizzle's `sql` operators carefully: anything that emits PostgreSQL-only syntax (`ilike`, `::casts`, array operators, `jsonb` functions) will be passed to Firebird unchanged.
+- drizzle-orm's array operators (`arrayContains`, `arrayContained`, `arrayOverlaps`) are refused with a clear error: Firebird arrays can't be queried in SQL. Other PostgreSQL-only syntax you write in `` sql`…` `` yourself (`::` casts, `jsonb` functions) reaches Firebird unchanged; use `cast(… as …)` and Firebird's functions instead.
 
 ## Development
 

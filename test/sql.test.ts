@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { and, eq, gt, sql } from 'drizzle-orm';
+import * as pg from 'drizzle-orm';
 import {
 	callFunction,
 	executeProcedure,
@@ -243,5 +244,44 @@ describe('procedures and functions', () => {
 	it('refuses other objects', () => {
 		expect(() => executeProcedure(twice as never)).toThrow(/takes a procedure/);
 		expect(() => callFunction(addOne as never)).toThrow(/takes a function/);
+	});
+});
+
+describe("drizzle-orm's PostgreSQL operators", () => {
+	const render = (q: ReturnType<typeof sql>) => new FirebirdDialect().sqlToQuery(q);
+
+	it('rewrites ilike and notIlike to lower() like lower()', () => {
+		expect(db.select({ id: users.id }).from(users).where(pg.ilike(users.name, 'a%')).toSQL()).toEqual({
+			sql: 'select "ID" from "USERS" where lower("USERS"."NAME") like lower(?)',
+			params: ['a%'],
+		});
+		const both = db.select({ id: users.id }).from(users).where(and(pg.notIlike(users.name, 'x%'), pg.ilike(users.name, users.name))).toSQL();
+		expect(both.sql).toBe('select "ID" from "USERS" where (lower("USERS"."NAME") not like lower(?) and lower("USERS"."NAME") like lower("USERS"."NAME"))');
+	});
+
+	it('rewrites them in subqueries, select lists, updates, deletes and raw SQL', () => {
+		const sub = db.select({ id: users.id }).from(users).where(pg.ilike(users.name, 'a%'));
+		expect(db.select().from(users).where(pg.inArray(users.id, sub)).toSQL().sql).toContain('where lower("USERS"."NAME") like lower(?))');
+		const aliased = db.select().from(sub.as('s')).toSQL().sql;
+		expect(aliased).toContain('lower("USERS"."NAME") like lower(?)');
+		expect(db.select({ m: sql<boolean>`${pg.ilike(users.name, 'a%')}`.as('m') }).from(users).toSQL().sql).toBe(
+			'select lower("USERS"."NAME") like lower(?) as "M" from "USERS"',
+		);
+		expect(db.update(users).set({ name: 'x' }).where(pg.ilike(users.name, 'a%')).toSQL().sql).toBe(
+			'update "USERS" set "NAME" = ? where lower("USERS"."NAME") like lower(?)',
+		);
+		expect(db.delete(users).where(pg.notIlike(users.name, 'a%')).toSQL().sql).toBe('delete from "USERS" where lower("USERS"."NAME") not like lower(?)');
+		expect(render(sql`select 1 from rdb$database where ${'Ann'} ilike ${'a%'}`).sql).toBe('select 1 from rdb$database where lower(?) like lower(?)');
+	});
+
+	it('leaves other SQL alone', () => {
+		const q = sql`select ${users.name} from ${users} where ${users.name} like ${'a%'}`;
+		expect(render(q).sql).toBe('select "USERS"."NAME" from "USERS" where "USERS"."NAME" like ?');
+	});
+
+	it('refuses the array operators with a clear error', () => {
+		const tags = sql.identifier('tags');
+		expect(() => render(sql`select 1 from rdb$database where ${pg.arrayContains(tags as never, [1])}`)).toThrow(/arrayContains\(\) \(@>\) is not supported: Firebird has no array operators/);
+		expect(() => db.select().from(users).where(pg.arrayOverlaps(users.id as never, [1])).toSQL()).toThrow(/arrayOverlaps/);
 	});
 });

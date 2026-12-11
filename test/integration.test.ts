@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import * as Firebird from 'node-firebird';
-import { asc, eq, gt, sql } from 'drizzle-orm';
+import { asc, eq, gt, ilike as pgIlike, notIlike as pgNotIlike, sql } from 'drizzle-orm';
 import {
 	bigint,
 	blob,
@@ -183,6 +183,14 @@ describe('CRUD', () => {
 		await db.insert(users).values([{ name: 'Ann' }, { name: 'Bob' }]);
 		expect((await db.select().from(users).where(ilike(users.name, 'A%'))).map((u) => u.name)).toEqual(['Ann']);
 		expect((await db.select().from(users).where(containing(users.name, 'OB'))).map((u) => u.name)).toEqual(['Bob']);
+	});
+
+	it("runs drizzle-orm's own ilike and notIlike", async () => {
+		await db.insert(users).values([{ name: 'Ann' }, { name: 'Bob' }]);
+		expect((await db.select().from(users).where(pgIlike(users.name, 'a%'))).map((u) => u.name)).toEqual(['Ann']);
+		expect((await db.select().from(users).where(pgNotIlike(users.name, 'A%'))).map((u) => u.name)).toEqual(['Bob']);
+		const sub = db.select({ id: users.id }).from(users).where(pgIlike(users.name, '%OB'));
+		expect((await db.select({ name: users.name }).from(users).where(sql`${users.id} in ${sub}`)).map((u) => u.name)).toEqual(['Bob']);
 	});
 
 	it('runs raw SQL with db.execute', async () => {

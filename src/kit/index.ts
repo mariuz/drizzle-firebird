@@ -131,7 +131,8 @@ function connectionOptions(config: FirebirdKitConfig): Firebird.Options {
 	const c = config.dbCredentials;
 	if (!c) throw new Error('drizzle-firebird kit: dbCredentials is missing from the config');
 	const options = typeof c === 'string' ? Firebird.parseConnectionUri(c) : (c as Firebird.Options);
-	return { blobAsText: true, ...options };
+	// studio shows BIGINT / NUMERIC beyond 2^53 exactly
+	return { blobAsText: true, numericMode: 'safe', ...options };
 }
 
 /** The database's structure, only the objects the config's filters select. */

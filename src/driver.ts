@@ -49,11 +49,17 @@ export function drizzle(...params: any[]): FirebirdDatabaseWithClient<any> {
 	throw new TypeError('drizzle-firebird: expected a node-firebird Database or pool, a connection string, or a config object');
 }
 
-/** Options for pools created here: text BLOBs (text(), json()) must come back as strings. */
-function withDefaults(connection: Firebird.Options | string): Firebird.Options | string {
-	if (typeof connection !== 'string') return { blobAsText: true, ...connection };
+/**
+ * Options for pools created here: text BLOBs (text(), json()) come back as
+ * strings, and BIGINT / NUMERIC values beyond 2^53 as exact strings
+ * (numericMode 'safe') rather than rounded numbers, so bigint({ mode: 'bigint' })
+ * and numeric() columns read them exactly. Options given win.
+ */
+export function withDefaults(connection: Firebird.Options | string): Firebird.Options | string {
+	const defaults = { blobAsText: true, numericMode: 'safe' } as const;
+	if (typeof connection !== 'string') return { ...defaults, ...connection };
 	// URI forms can be parsed into options; other connection-string forms are passed through as-is.
-	return /^[a-z][a-z0-9+.-]*:\/\//i.test(connection) ? { blobAsText: true, ...Firebird.parseConnectionUri(connection) } : connection;
+	return /^[a-z][a-z0-9+.-]*:\/\//i.test(connection) ? { ...defaults, ...Firebird.parseConnectionUri(connection) } : connection;
 }
 
 function isClient(value: unknown): value is FirebirdClient {

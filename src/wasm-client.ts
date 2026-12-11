@@ -50,7 +50,16 @@ export interface FirebirdWasmClientOptions {
 	 * conflict. Default 10000. See {@link FirebirdWasmClient}.
 	 */
 	lockTimeout?: number;
+	/**
+	 * BIGINT, INT128 and the NUMERIC / DECIMAL backed by them, as node-firebird's
+	 * option of the same name: `'safe'` (default) gives a number when it is exact
+	 * and an exact string otherwise; `'string'` always a string; `'lossy'` a
+	 * number (an INT128 beyond 2^53 stays a string).
+	 */
+	numericMode?: FirebirdNumericMode;
 }
+
+export type FirebirdNumericMode = 'lossy' | 'safe' | 'string';
 
 /* Firebird SQL type codes, as firebird-wasm reports them. */
 const SQL_SHORT = 500;
@@ -191,22 +200,30 @@ function parseZoned(text: string, zoneRegions: boolean): Date | string {
 	return new Date((((instant - Date.UTC(2020, 0, 1)) % day) + day) % day);
 }
 
-/** node-firebird's default numericMode 'lossy': numbers, except INT128 beyond 2^53. */
-function convertNumeric(value: unknown, type: number): unknown {
+/** Whether a decimal's digits (its integer coefficient) are within 2^53, so a number holds it. */
+function safeCoefficient(text: string): boolean {
+	try {
+		return BigInt(text.replace(/[-.]/g, '')) <= MAX_SAFE;
+	} catch {
+		return false; // not a plain decimal: keep the string
+	}
+}
+
+/**
+ * An integer or fixed-point value as node-firebird's numericMode gives it.
+ * firebird-wasm sends a number when it is exact and a string otherwise.
+ */
+function convertNumeric(value: unknown, type: number, mode: FirebirdNumericMode): unknown {
+	if (mode === 'string') return String(value);
 	if (typeof value === 'number') return value;
 	const text = String(value);
-	if (type !== SQL_INT128) return Number(text);
-	try {
-		if (BigInt(text.replace(/[-.]/g, '')) <= MAX_SAFE) return Number(text);
-	} catch {
-		// not a plain decimal: keep the string
-	}
-	return text;
+	if (mode === 'lossy' && type !== SQL_INT128) return Number(text);
+	return safeCoefficient(text) ? Number(text) : text;
 }
 
 type Converter = (value: any) => unknown;
 
-function converters(fields: FirebirdWasmField[], zoneRegions: boolean): Array<Converter | null> {
+function converters(fields: FirebirdWasmField[], zoneRegions: boolean, mode: FirebirdNumericMode): Array<Converter | null> {
 	return fields.map((f) => {
 		switch (f.type) {
 			case SQL_SHORT:
@@ -214,7 +231,7 @@ function converters(fields: FirebirdWasmField[], zoneRegions: boolean): Array<Co
 			case SQL_INT64:
 			case SQL_INT128: {
 				const type = f.type;
-				return (v) => convertNumeric(v, type);
+				return (v) => convertNumeric(v, type, mode);
 			}
 			case SQL_TYPE_DATE:
 			case SQL_TYPE_TIME:
@@ -234,9 +251,9 @@ function converters(fields: FirebirdWasmField[], zoneRegions: boolean): Array<Co
 	});
 }
 
-function shapeRows(result: WasmResult, asObject: boolean, zoneRegions: boolean): unknown[] {
+function shapeRows(result: WasmResult, asObject: boolean, zoneRegions: boolean, mode: FirebirdNumericMode): unknown[] {
 	const fields = result.fields ?? [];
-	const convert = converters(fields, zoneRegions);
+	const convert = converters(fields, zoneRegions, mode);
 	return (result.rows ?? []).map((raw) => {
 		const values = raw as unknown[];
 		const row: Record<string, unknown> | unknown[] = asObject ? {} : [];
@@ -422,6 +439,7 @@ export class FirebirdWasmClient {
 	private paramTypes = new Map<string, Array<number | undefined>>();
 	private checked?: Promise<{ zoneRegions: boolean }>;
 	private readonly lockTimeout: number;
+	private readonly numericMode: FirebirdNumericMode;
 
 	constructor(
 		/** The firebird-wasm engine. */
@@ -429,6 +447,7 @@ export class FirebirdWasmClient {
 		options: FirebirdWasmClientOptions = {},
 	) {
 		this.lockTimeout = options.lockTimeout ?? DEFAULT_LOCK_TIMEOUT;
+		this.numericMode = options.numericMode ?? 'safe';
 	}
 
 	/** One-time checks of the engine: binary values as bytes, time zone data. */
@@ -496,7 +515,7 @@ export class FirebirdWasmClient {
 				meta = { rows: [], fields: [], affectedRows: affected, warnings: [] };
 			} else {
 				const result = await (tx ?? this.engine).query(sql, values, { rowMode: 'array' });
-				const rows = shapeRows(result, asObject, zoneRegions);
+				const rows = shapeRows(result, asObject, zoneRegions, this.numericMode);
 				const isSelect = kind === 'select' || kind === 'block';
 				meta = {
 					rows,

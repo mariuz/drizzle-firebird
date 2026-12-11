@@ -563,6 +563,18 @@ npm run build && cd examples/browser && npm install && npm run build && npm test
 
 Integration tests create a throw-away database at `/var/lib/firebird/data/drizzle-test-<pid>.fdb` on the server. Override with `FIREBIRD_HOST`, `FIREBIRD_PORT`, `FIREBIRD_DATABASE`, `FIREBIRD_USER`, `FIREBIRD_PASSWORD`.
 
+### Releasing
+
+Bump the version, tag and publish a GitHub release; the [Publish to npm](.github/workflows/publish.yml) workflow then publishes the package:
+
+```sh
+npm version 0.12.0 --no-git-tag-version && git commit -am "chore: release 0.12.0" && git push
+git tag -a v0.12.0 -m v0.12.0 && git push origin v0.12.0
+gh release create v0.12.0 --notes-file notes.md   # add --prerelease for a "next" release
+```
+
+The workflow checks that the tag matches `package.json`, builds, runs the tests on firebird-wasm, and publishes with npm trusted publishing and provenance. It skips versions already on npm. To publish an older tag, run it by hand: `gh workflow run publish.yml -f tag=v0.11.0`.
+
 ## License
 
 MIT

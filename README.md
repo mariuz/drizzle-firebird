@@ -164,6 +164,27 @@ export const settings = firebirdTable('settings', { key: varchar('key', { length
 
 Tables declared with `firebirdTable()` stay unqualified. The server resolves them through the connection's search path, `PUBLIC` by default; set it with node-firebird's `searchPath` or `defaultSchema` connection options. Schema names follow [identifier case](#identifier-case) like any other name. Joins, upserts, `RETURNING`, relational queries and migrations work with schema-qualified tables.
 
+### Views and sequences
+
+```ts
+import { firebirdSequence, firebirdView, nextValue } from 'drizzle-firebird';
+
+export const activeUsers = firebirdView('active_users').as((qb) =>
+  qb.select({ id: users.id, name: users.name }).from(users).where(eq(users.active, true)),
+);
+export const userCounts = firebirdView('user_counts', { total: integer('total') }).as(
+  sql`select count(*) as total from users`,
+);
+export const invoiceNumbers = firebirdSequence('invoice_numbers', { startWith: 1000, increment: 1 });
+
+await db.select().from(activeUsers);
+await db.insert(invoices).values({ number: nextValue(invoiceNumbers), total: '9.99' }); // NEXT VALUE FOR
+```
+
+- **Views:** `firebirdView()` builds its query with Firebird's SQL (`FETCH`/`OFFSET`, …). Select from a view like a table. Firebird has no materialized views.
+- **Sequences:** Firebird sequences (generators) have only `startWith` and `increment`; `minValue`, `maxValue`, `cache` and `cycle` are rejected. On Firebird 3, `START WITH n` makes the first value n + increment.
+- **Firebird 6 schemas:** `firebirdSchema('sales').view(…)` and `.sequence(…)` work too.
+
 ### Identifier case
 
 Firebird stores unquoted identifiers in upper case. By default drizzle-firebird upper-cases every simple name and quotes it, so
@@ -384,6 +405,7 @@ npx drizzle-firebird check                       # fails if the migrations folde
   - computed columns (`` .generatedAlwaysAs(sql`…`) ``, which Firebird computes on read)
   - primary keys, unique constraints, foreign keys and checks
   - indexes: descending, partial on Firebird 5, and expression indexes (`` index('users_email_lower').on(sql`lower(${t.email})`) ``, with a trailing `desc` inside the `sql` for a descending one)
+  - [views and sequences](#views-and-sequences). A changed view is dropped and recreated, together with the views that read it. Firebird won't drop or rename a column while a view uses it, so views on a table whose columns are dropped, renamed or retyped are recreated around the change. A sequence's increment can be changed; a changed `startWith` is reported, not generated.
 - **Renamed columns:** when a table loses some columns and gains others, the CLI asks whether any were renamed. Off a terminal, pass `--rename users.name=full_name` (repeatable). A rename becomes `ALTER COLUMN … TO …`, so the data stays. Firebird won't rename a column that a key, foreign key, check or computed column uses, so those are dropped before the rename and recreated after it. Firebird can't rename tables: a renamed table is generated as a drop and a create, with a warning.
 - **Identity changes:** switching between `ALWAYS` and `BY DEFAULT`, changing `INCREMENT BY`, or removing the identity uses Firebird 4 syntax. Turning an existing column into an identity column isn't possible in Firebird, so it's reported, not generated. On Firebird 3, `START WITH n` starts the counter at n + 1.
 - **pull** reads the system tables and writes the schema module (the config's `schema` file, or `--out`). When the migrations folder is empty, it also records a baseline, so the next `generate` holds only what you change after that.
@@ -439,7 +461,7 @@ The overhead column is the median of paired differences (each drizzle run minus 
 
 ## Limitations
 
-- **No drizzle-kit.** drizzle-kit has no Firebird dialect; use the [`drizzle-firebird` CLI](#generating-migrations-the-drizzle-firebird-cli) instead. It has no `studio`; views, sequences, triggers and procedures go in `--custom` migrations.
+- **No drizzle-kit.** drizzle-kit has no Firebird dialect; use the [`drizzle-firebird` CLI](#generating-migrations-the-drizzle-firebird-cli) instead. It has no `studio`; triggers, procedures and domains go in `--custom` migrations.
 - Not supported by Firebird, and rejected with a clear error: upserts on `insert … select`, `UPDATE … FROM`, `INTERSECT`/`EXCEPT`, `DISTINCT ON`, `FOR SHARE`, `WITH … INSERT`. NOWAIT is a transaction option (`{ wait: false }`).
 - `RETURNING` on an `UPDATE`/`DELETE` that touches more than one row needs Firebird 5. (Multi-row *inserts* with `returning()` work on every version, since each row is its own statement.)
 - Untyped parameters in a select list (`select ? from …`) fail with "Data type unknown"; wrap them in `cast(… as …)`.

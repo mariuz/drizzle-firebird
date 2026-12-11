@@ -1,5 +1,7 @@
 import {
 	tableKey,
+	type FirebirdSequenceSnapshot,
+	type FirebirdViewSnapshot,
 	type FirebirdCheckSnapshot,
 	type FirebirdColumnSnapshot,
 	type FirebirdForeignKeySnapshot,
@@ -189,6 +191,8 @@ export function diffSnapshots(original: FirebirdSnapshot, next: FirebirdSnapshot
 	const createIndexes: string[] = [];
 	const addRefs: string[] = []; // foreign keys, last
 	const dropSchemas: string[] = [];
+	/** Tables whose columns are dropped, renamed or retyped: views on them are rebuilt. */
+	const touchedTables = new Set<string>();
 
 	for (const s of next.schemas) if (!prev.schemas.includes(s)) createSchemas.push(`CREATE SCHEMA ${q(s)};`);
 	for (const s of prev.schemas) if (!next.schemas.includes(s)) dropSchemas.push(`DROP SCHEMA ${q(s)};`);
@@ -278,6 +282,7 @@ export function diffSnapshots(original: FirebirdSnapshot, next: FirebirdSnapshot
 			// computed columns last: they may use the columns added with them
 			(x, y) => Number(after.columns[x]!.generated !== undefined) - Number(after.columns[y]!.generated !== undefined),
 		);
+		if (dropColumns.length || rebuilt.length) touchedTables.add(key);
 		for (const name of dropColumns) alterColumns.push(`ALTER TABLE ${t} DROP ${q(name)};`);
 		for (const name of addColumns) {
 			const column = after.columns[name]!;
@@ -345,9 +350,17 @@ export function diffSnapshots(original: FirebirdSnapshot, next: FirebirdSnapshot
 		for (const fk of fks.added) addRefs.push(`ALTER TABLE ${t} ADD ${foreignKey(fk)};`);
 	}
 
+	for (const id of retyped) touchedTables.add(id.split('\0')[0]!);
+	for (const table of dropped) touchedTables.add(tableKey(table));
+
+	const seq = diffSequences(prev.sequences ?? {}, next.sequences ?? {}, warnings);
+	const views = diffViews(prev.views ?? {}, next.views ?? {}, prev, touchedTables);
+
 	return {
 		statements: [
 			...createSchemas,
+			...seq.create,
+			...views.drop,
 			...dropRefs,
 			...dropConstraints,
 			...dropTables,
@@ -358,8 +371,110 @@ export function diffSnapshots(original: FirebirdSnapshot, next: FirebirdSnapshot
 			...addConstraints,
 			...createIndexes,
 			...addRefs,
+			...seq.alter,
+			...views.create,
+			...seq.drop,
 			...dropSchemas,
 		],
 		warnings,
 	};
+}
+
+function diffSequences(
+	prev: Record<string, FirebirdSequenceSnapshot>,
+	next: Record<string, FirebirdSequenceSnapshot>,
+	warnings: string[],
+): { create: string[]; alter: string[]; drop: string[] } {
+	const create: string[] = [];
+	const alter: string[] = [];
+	const drop: string[] = [];
+	for (const [key, s] of Object.entries(next)) {
+		const before = prev[key];
+		if (!before) {
+			const options = [
+				...(s.startWith !== undefined ? [`START WITH ${s.startWith}`] : []),
+				...(s.increment !== undefined ? [`INCREMENT BY ${s.increment}`] : []),
+			];
+			create.push(`CREATE SEQUENCE ${qt(s)}${options.length ? ` ${options.join(' ')}` : ''};`);
+			continue;
+		}
+		if (before.increment !== s.increment) alter.push(`ALTER SEQUENCE ${qt(s)} INCREMENT BY ${s.increment ?? 1};`);
+		if (before.startWith !== s.startWith) {
+			warnings.push(
+				`sequence ${key}: START WITH only applies to new sequences; not generated. To move the counter, add ALTER SEQUENCE … RESTART WITH n by hand.`,
+			);
+		}
+	}
+	for (const [key, s] of Object.entries(prev)) {
+		if (!(key in next)) {
+			drop.push(`DROP SEQUENCE ${qt(s)};`);
+			warnings.push(`Drops sequence ${key}; its current value is lost.`);
+		}
+	}
+	return { create, alter, drop };
+}
+
+/** Whether a view's query names a table or view: quoted, or unquoted in any case. */
+function mentions(definition: string, name: string): boolean {
+	if (definition.includes(q(name))) return true;
+	if (!/^[A-Z_][A-Z0-9_$]*$/.test(name)) return false;
+	return new RegExp(`(^|[^A-Za-z0-9_$"])${name.replace(/\$/g, '\\$')}($|[^A-Za-z0-9_$"])`, 'i').test(definition);
+}
+
+const normalize = (definition: string) => definition.replace(/\s+/g, ' ').trim();
+
+/**
+ * Views are dropped first and created last, both in dependency order. A view
+ * is rebuilt when its query changes, when a view it reads is rebuilt, and
+ * when a table it reads loses, renames or retypes columns (Firebird refuses
+ * those changes while a view uses the column).
+ */
+function diffViews(
+	prev: Record<string, FirebirdViewSnapshot>,
+	next: Record<string, FirebirdViewSnapshot>,
+	prevSnapshot: FirebirdSnapshot,
+	touchedTables: Set<string>,
+): { drop: string[]; create: string[] } {
+	// by name only: a false match rebuilds a view that did not need it, nothing worse
+	const reads = (view: FirebirdViewSnapshot, key: string, target: { name: string; schema?: string }) =>
+		key !== tableKey(target) && mentions(view.definition, target.name);
+
+	const rebuild = new Set<string>();
+	for (const [key, view] of Object.entries(prev)) {
+		const after = next[key];
+		if (!after || normalize(after.definition) !== normalize(view.definition)) rebuild.add(key);
+		else if ([...touchedTables].some((t) => prevSnapshot.tables[t] && reads(view, key, prevSnapshot.tables[t]!))) {
+			rebuild.add(key);
+		}
+	}
+	// views reading a rebuilt view are rebuilt too
+	for (let grew = true; grew; ) {
+		grew = false;
+		for (const [key, view] of Object.entries(prev)) {
+			if (!rebuild.has(key) && [...rebuild].some((r) => reads(view, key, prev[r]!))) {
+				rebuild.add(key);
+				grew = true;
+			}
+		}
+	}
+
+	const drop: string[] = [];
+	const dropping = new Set(rebuild);
+	while (dropping.size) {
+		// a view no other remaining one reads
+		const key = [...dropping].find((k) => ![...dropping].some((o) => o !== k && reads(prev[o]!, o, prev[k]!))) ?? [...dropping][0]!;
+		drop.push(`DROP VIEW ${qt(prev[key]!)};`);
+		dropping.delete(key);
+	}
+
+	const create: string[] = [];
+	const creating = new Set(Object.keys(next).filter((k) => !(k in prev) || rebuild.has(k)));
+	while (creating.size) {
+		// a view that reads no view still to be created
+		const key = [...creating].find((k) => ![...creating].some((o) => o !== k && reads(next[k]!, k, next[o]!))) ?? [...creating][0]!;
+		const view = next[key]!;
+		create.push(`CREATE VIEW ${qt(view)} AS\n${view.definition};`);
+		creating.delete(key);
+	}
+	return { drop, create };
 }

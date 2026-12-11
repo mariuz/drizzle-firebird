@@ -3,7 +3,9 @@ import {
 	tableKey,
 	type FirebirdReferentialAction,
 	type FirebirdSnapshot,
+	type FirebirdSequenceSnapshot,
 	type FirebirdTableSnapshot,
+	type FirebirdViewSnapshot,
 } from './snapshot.js';
 
 /*
@@ -161,6 +163,38 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 	}
 	const tableOf = (r: Record<string, unknown>, field = 'RELATION_NAME') => tables.get(k(r, r[field]));
 
+	const views = new Map<string, FirebirdViewSnapshot>();
+	for (const r of await query(
+		`select trim(r.rdb$relation_name) as NAME, r.rdb$view_source as SOURCE${s('r')} from rdb$relations r
+		 where coalesce(r.rdb$system_flag, 0) = 0 and r.rdb$view_blr is not null
+		 order by r.rdb$relation_name`,
+	)) {
+		const name = str(r.NAME)!;
+		if (exclude.has(name)) continue;
+		const schema = schemaOf(r);
+		if (schema && !snapshot.schemas.includes(schema)) snapshot.schemas.push(schema);
+		views.set(k(r, name), { name, ...(schema ? { schema } : {}), definition: String(r.SOURCE ?? '').trim(), columns: {} });
+	}
+
+	for (const r of await query(
+		`select trim(g.rdb$generator_name) as NAME, g.rdb$initial_value as START_WITH, g.rdb$generator_increment as INCREMENT${s('g')}
+		 from rdb$generators g where coalesce(g.rdb$system_flag, 0) = 0 order by g.rdb$generator_name`,
+	)) {
+		const name = str(r.NAME)!;
+		if (exclude.has(name)) continue;
+		const schema = schemaOf(r);
+		if (schema && !snapshot.schemas.includes(schema)) snapshot.schemas.push(schema);
+		const start = num(r.START_WITH);
+		const increment = num(r.INCREMENT);
+		const sequence: FirebirdSequenceSnapshot = {
+			name,
+			...(schema ? { schema } : {}),
+			...(start !== undefined && start !== 0 && start !== 1 ? { startWith: start } : {}),
+			...(increment !== undefined && increment !== 1 ? { increment } : {}),
+		};
+		snapshot.sequences![tableKey(sequence)] = sequence;
+	}
+
 	const fields = await query(
 		`select trim(rf.rdb$relation_name) as RELATION_NAME, trim(rf.rdb$field_name) as NAME, rf.rdb$null_flag as NULL_FLAG,
 		        rf.rdb$default_source as DEFAULT_SOURCE, rf.rdb$identity_type as IDENTITY_TYPE,
@@ -176,6 +210,12 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 	);
 	for (const f of fields) {
 		const table = tableOf(f);
+		const view = table ? undefined : views.get(k(f, f.RELATION_NAME));
+		if (view) {
+			const name = str(f.NAME)!;
+			view.columns![name] = { name, type: fieldType(f, (id) => charsets.get(id), defaultCharset) };
+			continue;
+		}
 		if (!table) continue;
 		const name = str(f.NAME)!;
 		const type = fieldType(f, (id) => charsets.get(id), defaultCharset);
@@ -291,5 +331,6 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 	}
 
 	for (const table of tables.values()) snapshot.tables[tableKey(table)] = table;
+	for (const view of views.values()) snapshot.views![tableKey(view)] = view;
 	return { snapshot, major, warnings };
 }

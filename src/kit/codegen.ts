@@ -150,6 +150,17 @@ export function generateSchemaSource(snapshot: FirebirdSnapshot, options: Firebi
 		for (const [schema, v] of schemaVars) blocks.push(`export const ${v} = firebirdSchema(${str(nameOf(schema))});`);
 	}
 
+	for (const sequence of Object.values(snapshot.sequences ?? {})) {
+		const v = unique(camel(sequence.name), vars);
+		const options = [
+			...(sequence.startWith !== undefined ? [`startWith: ${sequence.startWith}`] : []),
+			...(sequence.increment !== undefined ? [`increment: ${sequence.increment}`] : []),
+		];
+		const factory = sequence.schema ? `${schemaVars.get(sequence.schema)}.sequence` : 'firebirdSequence';
+		if (!sequence.schema) imports.add('firebirdSequence');
+		blocks.push(`export const ${v} = ${factory}(${str(nameOf(sequence.name))}${options.length ? `, { ${options.join(', ')} }` : ''});`);
+	}
+
 	for (const table of tables) {
 		const key = tableKey(table);
 		const props = columnProps.get(key)!;
@@ -233,6 +244,23 @@ export function generateSchemaSource(snapshot: FirebirdSnapshot, options: Firebi
 		if (!table.schema) imports.add('firebirdTable');
 		const extra = extras.length ? `, (t) => [\n\t${extras.join(',\n\t')},\n]` : '';
 		blocks.push(`export const ${v} = ${factory}(${str(nameOf(table.name))}, {\n${columnLines.join('\n')}\n}${extra});`);
+	}
+
+	for (const view of Object.values(snapshot.views ?? {})) {
+		const v = unique(camel(view.name), vars);
+		const taken = new Set<string>();
+		const columnLines = Object.values(view.columns ?? {}).map((column) => {
+			const b = builder({ name: column.name, type: column.type, notNull: false }, nameOf(column.name));
+			for (const i of b.imports) imports.add(i);
+			return `\t${unique(camel(column.name), taken)}: ${b.call},`;
+		});
+		if (!columnLines.length) warnings.push(`view ${tableKey(view)}: no columns were read; typed as an empty view`);
+		const factory = view.schema ? `${schemaVars.get(view.schema)}.view` : 'firebirdView';
+		if (!view.schema) imports.add('firebirdView');
+		usesSql = true;
+		blocks.push(
+			`export const ${v} = ${factory}(${str(nameOf(view.name))}, {\n${columnLines.join('\n')}\n}).as(sql\`${tpl(view.definition)}\`);`,
+		);
 	}
 
 	if (unreachable.size) {

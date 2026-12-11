@@ -376,7 +376,7 @@ SET TERM ; ^
 
 ### Generating migrations: the `drizzle-firebird` CLI
 
-drizzle-kit has no Firebird dialect, so drizzle-firebird ships its own CLI. It covers drizzle-kit's `generate`, `migrate`, `pull`, `push`, `check`, `export` and `drop`:
+drizzle-kit has no Firebird dialect, so drizzle-firebird ships its own CLI. It covers drizzle-kit's `generate`, `migrate`, `pull`, `push`, `check`, `export`, `drop` and `up`:
 
 ```ts
 // drizzle-firebird.config.ts
@@ -389,6 +389,8 @@ export default defineConfig({
   // identifierCase, casing and migrationsTable: the same values you pass to drizzle() and migrate()
   // tablesFilter: ['!legacy_*'],  // pull and push manage only these tables, views and sequences
   // schemaFilter: ['sales'],      // …and only these Firebird 6 schemas
+  // strict: false,                // push: ask only before dropping a table, column or sequence
+  // verbose: false,               // push: print the number of statements, not the statements
 });
 ```
 
@@ -400,6 +402,7 @@ npx drizzle-firebird push                        # change the database to match 
 npx drizzle-firebird check                       # fails if the migrations folder is inconsistent or behind the schema
 npx drizzle-firebird export > schema.sql         # the whole schema as SQL
 npx drizzle-firebird drop                        # remove the latest migration
+npx drizzle-firebird up                          # rewrite older snapshots in the current format
 ```
 
 - **generate** compares your schema with the snapshot of the last migration (`drizzle/meta/*.json`) and writes the DDL in drizzle-kit's layout. It prints warnings for anything that can lose data; read the SQL before you apply it. `--custom` writes an empty migration to fill in by hand (triggers, procedures, data fixes). It covers:
@@ -413,14 +416,15 @@ npx drizzle-firebird drop                        # remove the latest migration
 - **Renamed columns:** when a table loses some columns and gains others, the CLI asks whether any were renamed. Off a terminal, pass `--rename users.name=full_name` (repeatable). A rename becomes `ALTER COLUMN … TO …`, so the data stays. Firebird won't rename a column that a key, foreign key, check or computed column uses, so those are dropped before the rename and recreated after it. Firebird can't rename tables: a renamed table is generated as a drop and a create, with a warning.
 - **Identity changes:** switching between `ALWAYS` and `BY DEFAULT`, changing `INCREMENT BY`, or removing the identity uses Firebird 4 syntax. Turning an existing column into an identity column isn't possible in Firebird, so it's reported, not generated. On Firebird 3, `START WITH n` starts the counter at n + 1.
 - **pull** reads the system tables and writes the schema module (the config's `schema` file, or `--out`). When the migrations folder is empty, it also records a baseline, so the next `generate` holds only what you change after that.
-- **push** compares the schema with the database itself, shows the statements and asks before running them (`--force` skips the question). Use it for prototypes and local databases; it writes no migration files.
+- **push** compares the schema with the database itself, shows the statements and asks before running them (`--force` skips the question). Use it for prototypes and local databases; it writes no migration files. drizzle-kit's `strict` and `verbose` options work the other way around here: both are on unless the config turns them off. With `strict: false`, push runs without asking unless a statement drops a table, a column or a sequence. With `verbose: false`, it prints the number of statements and only the ones that lose data. `--strict` and `--verbose` turn them back on for one run. In code, `push`'s `confirm` callback gets those statements as `dataLoss`.
 - **tablesFilter / schemaFilter** limit `pull` and `push` to some of the database, as in drizzle-kit. Each takes globs (`*`, `?`), matched without regard to case against the stored name, and a pattern that starts with `!` excludes. With only exclusions, everything else is included. `push` creates, changes and drops only the objects selected, so a database shared with other applications keeps their tables. Without filters, `push` drops every table, view and sequence the schema doesn't define (it shows the statements first). Objects outside any schema count as schema `PUBLIC`; a schema that still holds objects left out by the filters is never dropped.
 - **check** verifies the journal, the SQL files and the snapshot chain, which catches migrations generated on two branches. It also fails when the schema has changes that no migration holds yet, which is useful in CI.
 - **export** prints the DDL that creates the whole schema (what a first migration would hold) to stdout, for review or for setting up a database without the migrations table.
+- **up** rewrites the snapshots in `meta/` in the format this drizzle-firebird writes. Each release reads older snapshots as they are, so this is optional; it gives the files one shape. A snapshot written by a newer drizzle-firebird is refused (by `generate`, `check` and `up`) rather than misread.
 - **drop** removes the latest migration: its SQL file, its snapshot and its journal entry. Run `generate` again to rewrite it. Only the latest can go, so the snapshot chain stays whole, and a database it already ran on keeps its changes. It asks first; `--force` skips the question.
 - Schema files written in TypeScript are loaded with [esbuild](https://esbuild.github.io) (`npm i -D esbuild`). On Node 22.18 and later, files that need no transpiling also load without it.
 - Names drizzle derives (`users_email_unique`, foreign key names, …) are shortened to Firebird 3's 31-character limit, with a hash suffix so they stay stable.
-- The same steps are functions in `drizzle-firebird/kit` (`generate`, `pull`, `push`, `check`, `migrate`, `exportSql`, `drop`, `filterSnapshot`, `diffSnapshots`, `introspect`, `generateSchemaSource`), for your own tooling.
+- The same steps are functions in `drizzle-firebird/kit` (`generate`, `pull`, `push`, `check`, `migrate`, `exportSql`, `drop`, `up`, `filterSnapshot`, `losesData`, `diffSnapshots`, `introspect`, `generateSchemaSource`), for your own tooling.
 
 ## How it works
 

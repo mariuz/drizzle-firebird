@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { emptySnapshot, type FirebirdSnapshot } from './snapshot.js';
+import { emptySnapshot, normalizeSnapshot, type FirebirdSnapshot } from './snapshot.js';
 
 /*
  * The migrations folder, in drizzle-kit's layout, which migrate() reads:
@@ -52,7 +52,7 @@ export function readLatestSnapshot(out: string): FirebirdSnapshot {
 	if (!last) return emptySnapshot();
 	const path = snapshotPath(out, last.idx);
 	if (!existsSync(path)) throw new Error(`drizzle-firebird kit: ${path} is missing; it holds the schema after migration ${last.tag}`);
-	return JSON.parse(readFileSync(path, 'utf8')) as FirebirdSnapshot;
+	return normalizeSnapshot(JSON.parse(readFileSync(path, 'utf8')), path);
 }
 
 export interface WrittenMigration {

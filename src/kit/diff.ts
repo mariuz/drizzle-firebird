@@ -37,6 +37,16 @@ export interface FirebirdDiffOptions {
 }
 
 /** Per table, the columns only in `prev` and only in `next`: what could be renames. */
+/**
+ * Whether a statement from diffSnapshots destroys stored data: dropping a
+ * table, a column or a sequence. (Firebird itself refuses type changes that
+ * could lose data.) Errs on the safe side: a computed column dropped to be
+ * recreated counts too.
+ */
+export function losesData(statement: string): boolean {
+	return /^DROP (TABLE|SEQUENCE) /.test(statement) || /^ALTER TABLE \S+ DROP "/.test(statement);
+}
+
 export function renameCandidates(prev: FirebirdSnapshot, next: FirebirdSnapshot): Array<{ table: string; removed: string[]; added: string[] }> {
 	const result: Array<{ table: string; removed: string[]; added: string[] }> = [];
 	for (const [key, after] of Object.entries(next.tables)) {

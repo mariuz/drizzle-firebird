@@ -37,7 +37,7 @@ import {
 } from '../src/index.js';
 import { generateSchemaSource } from '../src/kit/codegen.js';
 import { diffSnapshots } from '../src/kit/diff.js';
-import { check as checkMigrations, drop, exportSql, generate, push } from '../src/kit/index.js';
+import { check as checkMigrations, drop, exportSql, generate, losesData, push, readLatestSnapshot, up } from '../src/kit/index.js';
 import { filterSnapshot, matcher } from '../src/kit/filter.js';
 import { readMigrations } from '../src/migrator.js';
 import { introspect } from '../src/kit/introspect.js';
@@ -179,6 +179,22 @@ describe('kit: snapshot from a schema', () => {
 		expect(tables.BOOKS!.indexes.BOOKS_UPPER_TITLE_IDX).toMatchObject({ expression: 'upper("TITLE")', descending: true });
 		expect(tables.BOOKS!.columns.ID).toMatchObject({ identity: 'byDefault', identityStart: 100 });
 		expect(Object.values(tables.BOOK_TAGS!.foreignKeys)[0]).toMatchObject({ columns: ['BOOK_ID'], tableTo: 'BOOKS', columnsTo: ['ID'], onDelete: 'cascade' });
+	});
+});
+
+describe('kit: statements that lose data', () => {
+	it('are the drops of tables, columns and sequences', () => {
+		expect(
+			[
+				'DROP TABLE "USERS";',
+				'DROP SEQUENCE "S"."SEQ";',
+				'ALTER TABLE "S"."USERS" DROP "EMAIL";',
+				'ALTER TABLE "USERS" DROP CONSTRAINT "USERS_EMAIL_UNIQUE";',
+				'DROP VIEW "ACTIVE_USERS";',
+				'DROP INDEX "USERS_NAME_IDX";',
+				'ALTER TABLE "USERS" ALTER COLUMN "NAME" TYPE VARCHAR(60);',
+			].filter(losesData),
+		).toEqual(['DROP TABLE "USERS";', 'DROP SEQUENCE "S"."SEQ";', 'ALTER TABLE "S"."USERS" DROP "EMAIL";']);
 	});
 });
 
@@ -438,6 +454,22 @@ describe('kit: generate writes the drizzle-kit layout', () => {
 		expect(readMigrations(join(dir, 'drizzle')).map((m) => m.name)).toEqual(['0000_init']);
 		expect((await generate(config, { base: dir })).statements).toEqual(['ALTER TABLE "USERS" ADD "EMAIL" VARCHAR(60);']);
 		expect(await checkMigrations(config, { base: dir })).toEqual({ problems: [], pending: [] });
+
+		// up: a snapshot written before views and sequences gains them; current ones stay as they are
+		const initial = join(dir, 'drizzle', 'meta', '0000_snapshot.json');
+		const { sequences: _s, views: _v, ...old } = JSON.parse(readFileSync(initial, 'utf8'));
+		writeFileSync(initial, JSON.stringify(old));
+		expect(up(config, { base: dir }).upgraded).toEqual([initial]);
+		expect(JSON.parse(readFileSync(initial, 'utf8'))).toMatchObject({ sequences: {}, views: {}, tables: old.tables });
+		expect(up(config, { base: dir }).upgraded).toEqual([]);
+		// a snapshot from a newer drizzle-firebird is refused, not misread
+		const latest = join(dir, 'drizzle', 'meta', '0001_snapshot.json');
+		const saved = readFileSync(latest, 'utf8');
+		writeFileSync(latest, saved.replace('"version": "1"', '"version": "99"'));
+		expect(() => readLatestSnapshot(join(dir, 'drizzle'))).toThrow(/format 99, newer than/);
+		expect((await checkMigrations(config, { base: dir })).problems).toEqual([expect.stringMatching(/0001_migration: snapshot format 99 is newer/)]);
+		writeFileSync(latest, saved);
+
 		drop(config, { base: dir });
 		drop(config, { base: dir });
 		expect(drop(config, { base: dir })).toEqual({ files: [] });
@@ -506,7 +538,9 @@ describe('kit: push', () => {
 
 			// a table the schema does not know: push would drop it…
 			await db.queryAsync('create table legacy_log (id integer)');
-			const unfiltered = await push(config, { base: dir, confirm: () => false });
+			let loss: string[] = [];
+			const unfiltered = await push(config, { base: dir, confirm: (_s, _w, info) => ((loss = info.dataLoss), false) });
+			expect(loss).toEqual(['DROP TABLE "LEGACY_LOG";']);
 			expect(unfiltered.statements).toEqual(['DROP TABLE "LEGACY_LOG";']);
 			expect(unfiltered.warnings).toContainEqual(expect.stringMatching(/^push drops "LEGACY_LOG".*tablesFilter/));
 			// …unless the filters leave it out

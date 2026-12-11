@@ -266,6 +266,10 @@ export function generateSchemaSource(snapshot: FirebirdSnapshot, options: Firebi
 			if (fk.onUpdate !== 'no action') call += `.onUpdate(${str(fk.onUpdate)})`;
 			extras.push(call);
 		}
+		if (table.sqlSecurity) {
+			imports.add('sqlSecurity');
+			extras.push(`sqlSecurity(${str(table.sqlSecurity)})`);
+		}
 
 		const v = tableVars.get(key)!;
 		const factory = table.schema ? `${schemaVars.get(table.schema)}.table` : 'firebirdTable';

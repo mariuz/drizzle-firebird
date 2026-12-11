@@ -193,6 +193,25 @@ describe('CRUD', () => {
 		expect((await db.select({ name: users.name }).from(users).where(sql`${users.id} in ${sub}`)).map((u) => u.name)).toEqual(['Bob']);
 	});
 
+	it('runs values in select lists, which Firebird cannot type on its own', async () => {
+		await db.insert(users).values([{ name: 'Ann' }]);
+		const [row] = await db
+			.select({
+				id: users.id,
+				greeting: sql<string>`${'hi '} || ${users.name}`,
+				next: sql<number>`${users.id} + ${1}`,
+				lower: sql<string>`lower(${'ABC'})`,
+				same: sql<boolean>`${1} = ${1}`,
+				pick: sql<string>`case when ${users.id} > 0 then ${'yes'} else ${'no'} end`,
+				label: sql<string>`${'ș'}`,
+				when: sql<Date>`${new Date(Date.UTC(2024, 0, 2))}`,
+			})
+			.from(users);
+		expect(row!.next).toBe(row!.id + 1);
+		expect(row).toMatchObject({ greeting: 'hi Ann', lower: 'abc', same: true, pick: 'yes', label: 'ș' });
+		expect(row!.when).toBeInstanceOf(Date);
+	});
+
 	it('runs raw SQL with db.execute', async () => {
 		await db.insert(users).values([{ name: 'Ann' }, { name: 'Bob' }]);
 		const res = await db.execute(sql`select count(*) as total from ${users} where ${users.name} = ${'Ann'}`);

@@ -9,6 +9,7 @@ import { PgColumn, PgDialect, getTableConfig, type PgDialectConfig, type PgTable
 import { getTableName } from 'drizzle-orm/table';
 import { EXCLUDED_ALIAS, type FirebirdUpsertConfig } from './insert.js';
 import { rewriteOperators } from './operators.js';
+import { castField } from './params.js';
 import type { PgInsertConfig, PgSelectConfig, PgUpdateConfig } from 'drizzle-orm/pg-core';
 
 /**
@@ -146,8 +147,15 @@ export class FirebirdDialect extends PgDialect {
 			throw new Error('drizzle-firebird: SELECT DISTINCT ON is not supported by Firebird');
 		}
 
+		// Firebird can't type a bare parameter in a select list: values in sql`…` are cast there
+		const fields = (config.fieldsFlat ?? orderSelectedFields(config.fields)) as NonNullable<PgSelectConfig['fieldsFlat']>;
+		const fieldsFlat = fields.map((f) => {
+			const field = castField(f.field);
+			return field === f.field ? f : { ...f, field };
+		});
 		const base = super.buildSelectQuery({
 			...config,
+			fieldsFlat,
 			limit: undefined,
 			offset: undefined,
 			lockingClause: undefined,

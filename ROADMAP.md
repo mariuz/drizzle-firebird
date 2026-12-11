@@ -6,10 +6,10 @@ What drizzle-firebird plans next. Items come mostly from the README's [Limitatio
 
 - **0.12.0: packages in the schema and the kit.** `firebirdPackage()` with a header and a body; `generate`, `push`, `pull` and the filters handle them. The first release published by the [Publish to npm](.github/workflows/publish.yml) workflow.
 - **0.12.1: drizzle-orm's `ilike` / `notIlike`** written as `lower(…) like lower(…)`; its array operators refused with a clear error.
+- **Values in select lists** (unreleased) cast to their types, so `select ?`, `name || ?` and `lower(?)` no longer fail with "Data type unknown".
 
 ## Next
 
-- **Untyped parameters in select lists.** `select ? from …` fails with "Data type unknown"; cast the parameter when its type is known from the column or value.
 - **Large integers.** `BIGINT` and `INT128` beyond 2^53 lose precision unless the connection uses `numericMode: 'safe'` or `'string'`. Consider a safer default, or a per-column mode.
 
 ## Later

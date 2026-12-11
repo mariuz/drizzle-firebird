@@ -265,7 +265,7 @@ describe("drizzle-orm's PostgreSQL operators", () => {
 		const aliased = db.select().from(sub.as('s')).toSQL().sql;
 		expect(aliased).toContain('lower("USERS"."NAME") like lower(?)');
 		expect(db.select({ m: sql<boolean>`${pg.ilike(users.name, 'a%')}`.as('m') }).from(users).toSQL().sql).toBe(
-			'select lower("USERS"."NAME") like lower(?) as "M" from "USERS"',
+			'select lower("USERS"."NAME") like lower(cast(? as varchar(2) character set utf8)) as "M" from "USERS"',
 		);
 		expect(db.update(users).set({ name: 'x' }).where(pg.ilike(users.name, 'a%')).toSQL().sql).toBe(
 			'update "USERS" set "NAME" = ? where lower("USERS"."NAME") like lower(?)',
@@ -283,5 +283,52 @@ describe("drizzle-orm's PostgreSQL operators", () => {
 		const tags = sql.identifier('tags');
 		expect(() => render(sql`select 1 from rdb$database where ${pg.arrayContains(tags as never, [1])}`)).toThrow(/arrayContains\(\) \(@>\) is not supported: Firebird has no array operators/);
 		expect(() => db.select().from(users).where(pg.arrayOverlaps(users.id as never, [1])).toSQL()).toThrow(/arrayOverlaps/);
+	});
+});
+
+describe('values in select lists', () => {
+	it('casts values written in sql`…` to their types', () => {
+		const q = db
+			.select({
+				greeting: sql<string>`${'hi '} || ${users.name}`,
+				next: sql<number>`${users.id} + ${1}`.as('next'),
+				big: sql`${2 ** 40}`,
+				ratio: sql`${0.5}`,
+				flag: sql`${true}`,
+				at: sql`${new Date(0)}`,
+				huge: sql`${2n ** 70n}`,
+				bytes: sql`${new Uint8Array([1, 2])}`,
+				long: sql`${'x'.repeat(9000)}`,
+			})
+			.from(users)
+			.toSQL();
+		expect(q.sql).toBe(
+			'select cast(? as varchar(3) character set utf8) || "NAME", "ID" + cast(? as integer) as "NEXT", cast(? as bigint), ' +
+				'cast(? as double precision), cast(? as boolean), cast(? as timestamp), cast(? as int128), cast(? as varchar(2) character set octets), ' +
+				'cast(? as blob sub_type text character set utf8) from "USERS"',
+		);
+		expect(q.params.slice(0, 2)).toEqual(['hi ', 1]);
+	});
+
+	it('counts characters, not bytes, and keeps an empty string castable', () => {
+		const q = db.select({ a: sql`${'ăîș'}`, b: sql`${''}` }).from(users).toSQL();
+		expect(q.sql).toBe('select cast(? as varchar(3) character set utf8), cast(? as varchar(1) character set utf8) from "USERS"');
+	});
+
+	it('leaves column-bound values, placeholders, nulls and the rest of the query alone', () => {
+		const q = db
+			.select({ p: sql`${sql.placeholder('x')}`, n: sql`coalesce(${users.name}, ${null})`, id: users.id })
+			.from(users)
+			.where(and(eq(users.name, 'ann'), sql`${users.id} > ${1}`))
+			.limit(5)
+			.toSQL();
+		expect(q.sql).toBe('select ?, coalesce("NAME", ?), "ID" from "USERS" where ("USERS"."NAME" = ? and "USERS"."ID" > ?) fetch next ? rows only');
+	});
+
+	it('casts in subqueries and unions too', () => {
+		const sub = db.select({ tag: sql`${'t'}`.as('tag') }).from(users).as('s');
+		expect(db.select().from(sub).toSQL().sql).toBe('select "TAG" from (select cast(? as varchar(1) character set utf8) as "TAG" from "USERS") "S"');
+		const union = db.select({ v: sql`${1}` }).from(users).union(db.select({ v: sql`${2}` }).from(users)).toSQL().sql;
+		expect(union).toBe('select cast(? as integer) from "USERS" union select cast(? as integer) from "USERS"');
 	});
 });

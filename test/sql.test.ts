@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { and, eq, gt, sql } from 'drizzle-orm';
 import {
+	callFunction,
+	executeProcedure,
+	firebirdFunction,
+	firebirdProcedure,
+	firebirdSchema,
+	selectProcedure,
 	decfloat,
 	drizzle,
 	excluded,
@@ -18,6 +24,7 @@ import {
 	uuid,
 	varchar,
 } from '../src/index.js';
+import { FirebirdDialect } from '../src/dialect.js';
 
 const users = firebirdTable('users', {
 	id: integer('id').primaryKey(),
@@ -206,5 +213,25 @@ describe('upserts (MERGE)', () => {
 			'timestamp with time zone',
 			'time with time zone',
 		]);
+	});
+});
+
+describe('procedures and functions', () => {
+	const addOne = firebirdProcedure('add_one', { input: { x: 'integer' }, output: { y: 'integer' }, body: 'begin y = x + 1; suspend; end' });
+	const noArgs = firebirdProcedure('cleanup', { body: 'begin end' });
+	const twice = firebirdFunction('twice', { schema: firebirdSchema('math'), input: { x: 'integer' }, returns: 'bigint', body: 'begin return x * 2; end' });
+	const render = (q: ReturnType<typeof sql>) => new FirebirdDialect().sqlToQuery(q);
+
+	it('runs, selects from and calls them', () => {
+		expect(render(executeProcedure(addOne, 41))).toMatchObject({ sql: 'execute procedure "ADD_ONE"(?)', params: [41] });
+		expect(render(executeProcedure(noArgs)).sql).toBe('execute procedure "CLEANUP"');
+		expect(render(selectProcedure(addOne, 1)).sql).toBe('select * from "ADD_ONE"(?)');
+		const q = db.select({ doubled: callFunction<number>(twice, users.id) }).from(users).toSQL();
+		expect(q.sql).toBe('select "MATH"."TWICE"("USERS"."ID") from "USERS"');
+	});
+
+	it('refuses other objects', () => {
+		expect(() => executeProcedure(twice as never)).toThrow(/takes a procedure/);
+		expect(() => callFunction(addOne as never)).toThrow(/takes a function/);
 	});
 });

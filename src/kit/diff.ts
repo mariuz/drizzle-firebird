@@ -10,6 +10,7 @@ import {
 	type FirebirdSnapshot,
 	type FirebirdTableSnapshot,
 } from './snapshot.js';
+import { diffPsql, droppedRoutines, mentions } from './diff-psql.js';
 
 /*
  * The DDL that turns the database described by one snapshot into the one
@@ -364,13 +365,32 @@ export function diffSnapshots(original: FirebirdSnapshot, next: FirebirdSnapshot
 	for (const table of dropped) touchedTables.add(tableKey(table));
 
 	const seq = diffSequences(prev.sequences ?? {}, next.sequences ?? {}, warnings);
-	const views = diffViews(prev.views ?? {}, next.views ?? {}, prev, touchedTables);
+	const views = diffViews(prev.views ?? {}, next.views ?? {}, prev, touchedTables, droppedRoutines(prev, next));
+	const psql = diffPsql(
+		prev,
+		next,
+		{
+			touchedTables,
+			changed: [
+				...[...touchedTables].map((k) => prev.tables[k]).filter((t) => t !== undefined),
+				...views.rebuilt,
+				...Object.entries(prev.sequences ?? {})
+					.filter(([k]) => !(k in (next.sequences ?? {})))
+					.map(([, s]) => s),
+			],
+			creatingViews: views.creating,
+		},
+		warnings,
+	);
 
 	return {
 		statements: [
 			...createSchemas,
 			...seq.create,
+			...psql.dropTriggers,
+			...psql.freeRoutines,
 			...views.drop,
+			...psql.dropRoutines,
 			...dropRefs,
 			...dropConstraints,
 			...dropTables,
@@ -382,7 +402,10 @@ export function diffSnapshots(original: FirebirdSnapshot, next: FirebirdSnapshot
 			...createIndexes,
 			...addRefs,
 			...seq.alter,
+			...psql.declareRoutines,
 			...views.create,
+			...psql.routineBodies,
+			...psql.createTriggers,
 			...seq.drop,
 			...dropSchemas,
 		],
@@ -424,13 +447,6 @@ function diffSequences(
 	return { create, alter, drop };
 }
 
-/** Whether a view's query names a table or view: quoted, or unquoted in any case. */
-function mentions(definition: string, name: string): boolean {
-	if (definition.includes(q(name))) return true;
-	if (!/^[A-Z_][A-Z0-9_$]*$/.test(name)) return false;
-	return new RegExp(`(^|[^A-Za-z0-9_$"])${name.replace(/\$/g, '\\$')}($|[^A-Za-z0-9_$"])`, 'i').test(definition);
-}
-
 const normalize = (definition: string) => definition.replace(/\s+/g, ' ').trim();
 
 /**
@@ -444,7 +460,8 @@ function diffViews(
 	next: Record<string, FirebirdViewSnapshot>,
 	prevSnapshot: FirebirdSnapshot,
 	touchedTables: Set<string>,
-): { drop: string[]; create: string[] } {
+	droppedRoutines: Array<{ name: string; schema?: string }>,
+): { drop: string[]; create: string[]; rebuilt: FirebirdViewSnapshot[]; creating: FirebirdViewSnapshot[] } {
 	// by name only: a false match rebuilds a view that did not need it, nothing worse
 	const reads = (view: FirebirdViewSnapshot, key: string, target: { name: string; schema?: string }) =>
 		key !== tableKey(target) && mentions(view.definition, target.name);
@@ -455,7 +472,7 @@ function diffViews(
 		if (!after || normalize(after.definition) !== normalize(view.definition)) rebuild.add(key);
 		else if ([...touchedTables].some((t) => prevSnapshot.tables[t] && reads(view, key, prevSnapshot.tables[t]!))) {
 			rebuild.add(key);
-		}
+		} else if (droppedRoutines.some((r) => mentions(view.definition, r.name))) rebuild.add(key);
 	}
 	// views reading a rebuilt view are rebuilt too
 	for (let grew = true; grew; ) {
@@ -479,6 +496,7 @@ function diffViews(
 
 	const create: string[] = [];
 	const creating = new Set(Object.keys(next).filter((k) => !(k in prev) || rebuild.has(k)));
+	const creatingViews = [...creating].map((k) => next[k]!);
 	while (creating.size) {
 		// a view that reads no view still to be created
 		const key = [...creating].find((k) => ![...creating].some((o) => o !== k && reads(next[k]!, k, next[o]!))) ?? [...creating][0]!;
@@ -486,5 +504,5 @@ function diffViews(
 		create.push(`CREATE VIEW ${qt(view)} AS\n${view.definition};`);
 		creating.delete(key);
 	}
-	return { drop, create };
+	return { drop, create, rebuilt: [...rebuild].map((k) => prev[k]!), creating: creatingViews };
 }

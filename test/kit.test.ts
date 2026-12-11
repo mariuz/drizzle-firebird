@@ -34,6 +34,11 @@ import {
 	firebirdSequence,
 	firebirdView,
 	nextValue,
+	firebirdTrigger,
+	firebirdProcedure,
+	firebirdFunction,
+	callFunction,
+	selectProcedure,
 } from '../src/index.js';
 import { generateSchemaSource } from '../src/kit/codegen.js';
 import { diffSnapshots } from '../src/kit/diff.js';
@@ -72,7 +77,11 @@ async function load(source: string): Promise<Record<string, unknown>> {
 const query = (text: string) => attachment.queryAsync(text) as Promise<Array<Record<string, unknown>>>;
 
 async function apply(statements: string[]) {
-	for (const statement of statements) await attachment.queryAsync(statement);
+	for (const statement of statements) {
+		await attachment.queryAsync(statement).catch((error: Error) => {
+			throw new Error(`${error.message}\n${statement}`);
+		});
+	}
 }
 
 /** Snapshots without the ids, for comparison. */
@@ -82,6 +91,9 @@ const structure = (s: FirebirdSnapshot) => ({
 	sequences: s.sequences ?? {},
 	// the columns introspection reports are for pull, not compared
 	views: Object.fromEntries(Object.entries(s.views ?? {}).map(([k, { columns: _, ...v }]) => [k, v])),
+	triggers: s.triggers ?? {},
+	procedures: s.procedures ?? {},
+	functions: s.functions ?? {},
 });
 
 function v1() {
@@ -128,7 +140,31 @@ function v1() {
 	]);
 	const bookIds = firebirdSequence('book_ids', { startWith: 1000, increment: 10 });
 	const { authorNames, bookCounts, prolific } = views(authors, authors.bio);
-	return { authors, books, tags, bookIds, authorNames, bookCounts, prolific };
+	return { authors, books, tags, bookIds, authorNames, bookCounts, prolific, ...psqlObjects(authors, 'bio') };
+}
+
+/** A trigger and a procedure that use the column `bio` (renamed by the alter test), a function, and a view on the procedure. */
+function psqlObjects(authors: any, bio: string) {
+	const authorsBiu = firebirdTrigger('authors_biu', {
+		table: authors,
+		timing: 'before',
+		events: ['update', 'insert'],
+		position: 5,
+		body: `begin\n  new.email = lower(new.email);\n  if (new.${bio} = '') then new.${bio} = null;\nend`,
+	});
+	const authorBios = firebirdProcedure('author_bios', {
+		input: { min_id: { type: 'integer', default: 0 } },
+		output: { id: 'integer', bio: 'blob sub_type text' },
+		body: `begin\n  for select id, ${bio} from authors where id >= :min_id into :id, :bio do suspend;\nend;`,
+	});
+	const twice = firebirdFunction('twice', {
+		input: { x: { type: 'integer', notNull: true } },
+		returns: 'bigint',
+		deterministic: true,
+		body: 'begin return x * 2; end',
+	});
+	const bioIds = firebirdView('bio_ids', { id: integer('id') }).as(sql`select id from author_bios(0)`);
+	return { authorsBiu, authorBios, twice, bioIds };
 }
 
 /** Views over authors (and over each other); `bio` is the column the alter test renames. */
@@ -250,6 +286,14 @@ describe('kit: generate, apply, introspect', () => {
 		expect(await db.select({ name: prolific.name }).from(prolific)).toEqual([{ name: 'ann' }]);
 		const first = (await db.execute(sql`select ${nextValue(bookIds)} as v from rdb$database`)).rows[0] as { V: number };
 		expect(first.V).toBe(major >= 4 ? 1000 : 1010); // Firebird 3 starts after START WITH
+
+		// the trigger, procedure and function at run time
+		const { authorBios, twice, bioIds } = v1();
+		await db.update(authors).set({ email: 'ANN@X.ORG', bio: '' });
+		expect(await db.select({ email: authors.email, bio: authors.bio }).from(authors).where(eq(authors.name, 'ann'))).toEqual([{ email: 'ann@x.org', bio: null }]);
+		expect((await db.execute(selectProcedure(authorBios, 0))).rows.map((r) => (r as { ID: number }).ID).sort()).toEqual([1, 2]);
+		expect(await db.select().from(bioIds)).toHaveLength(2);
+		expect((await db.execute(sql`select ${callFunction(twice, 21)} as d from rdb$database`)).rows).toEqual([{ D: 42 }]);
 		await db.delete(authors);
 	});
 
@@ -265,6 +309,12 @@ describe('kit: generate, apply, introspect', () => {
 		expect(source).toContain("index('books_upper_title_idx').on(sql`UPPER(\"TITLE\") desc`)".replace('UPPER', 'upper'));
 		expect(source).toContain('generatedByDefaultAsIdentity({ startWith: 100 })');
 		expect(source).toContain("foreignKey({ name: 'books_author_id_authors_id_fk', columns: [t.authorId], foreignColumns: [authors.id] }).onDelete('cascade')");
+		expect(source).toContain(
+			"export const authorsBiu = firebirdTrigger('authors_biu', {\n\ttable: authors,\n\ttiming: 'before',\n\tevents: ['insert', 'update'],\n\tposition: 5,",
+		);
+		expect(source).toContain("input: { minId: { type: 'integer', default: 0 } },".replace('minId', 'min_id'));
+		expect(source).toContain("output: { id: 'integer', bio: 'blob sub_type text' },");
+		expect(source).toContain("input: { x: { type: 'integer', notNull: true } },\n\treturns: 'bigint',\n\tdeterministic: true,\n\tbody: `begin return x * 2; end`,");
 		const pulled = fromSchema(await load(source));
 		expect(structure(pulled)).toEqual(structure(snapshot));
 	});
@@ -292,13 +342,22 @@ describe('kit: generate, apply, introspect', () => {
 		await attachment.queryAsync(`insert into authors (name, email, bio) values ('ann', 'ann@example.com', 'kept across the rename')`);
 		const prev = await introspect(query);
 		const bookIds = firebirdSequence('book_ids', { startWith: 1000, increment: 20 }); // other increment
-		const next = fromSchema({ authors: authors2, books, bookIds, ...views(authors2, authors2.biography) });
+		const next = fromSchema({ authors: authors2, books, bookIds, ...views(authors2, authors2.biography), ...psqlObjects(authors2, 'biography') });
 		const { statements, warnings } = diffSnapshots(prev.snapshot, next, { renames: [{ table: 'AUTHORS', from: 'BIO', to: 'BIOGRAPHY' }] });
 		expect(warnings.join('\n')).toMatch(/Drops tables BOOK_TAGS/);
 		// views on AUTHORS are rebuilt around the rename, readers first; BOOK_COUNTS is left alone
 		expect(statements.filter((x) => x.startsWith('DROP VIEW'))).toEqual(['DROP VIEW "PROLIFIC_AUTHORS";', 'DROP VIEW "AUTHOR_NAMES";']);
 		expect(statements.filter((x) => x.startsWith('CREATE VIEW')).map((x) => x.split(' ')[2])).toEqual(['"AUTHOR_NAMES"', '"PROLIFIC_AUTHORS"']);
 		expect(statements).toContain('ALTER SEQUENCE "BOOK_IDS" INCREMENT BY 20;');
+		// the trigger and the procedure use BIO: dropped / emptied before the rename, rebuilt after it
+		const at = (prefix: string) => statements.findIndex((x) => x.startsWith(prefix));
+		const rename = at('ALTER TABLE "AUTHORS" ALTER COLUMN "BIO"');
+		expect(at('DROP TRIGGER "AUTHORS_BIU"')).toBeLessThan(rename);
+		expect(statements[at('CREATE OR ALTER PROCEDURE "AUTHOR_BIOS"')]).toMatch(/AS\nBEGIN\n {2}SUSPEND;\nEND;$/);
+		expect(at('CREATE OR ALTER PROCEDURE "AUTHOR_BIOS"')).toBeLessThan(rename);
+		expect(statements.map((x) => x.startsWith('CREATE OR ALTER PROCEDURE "AUTHOR_BIOS"')).lastIndexOf(true)).toBeGreaterThan(rename);
+		expect(at('CREATE TRIGGER "AUTHORS_BIU"')).toBeGreaterThan(rename);
+		expect(statements.some((x) => /FUNCTION "TWICE"/.test(x))).toBe(false);
 		expect(warnings.join('\n')).not.toMatch(/drop \+ add/);
 		expect(statements).toContain('ALTER TABLE "AUTHORS" ALTER COLUMN "BIO" TO "BIOGRAPHY";');
 		expect(statements).toContain('ALTER TABLE "AUTHORS" ALTER COLUMN "NAME_UPPER" TYPE VARCHAR(80) COMPUTED BY (upper(trim("NAME")));');
@@ -308,6 +367,43 @@ describe('kit: generate, apply, introspect', () => {
 		const after = await introspect(query);
 		expect(structure(after.snapshot)).toEqual(structure(next));
 		void authors;
+	});
+
+	it('drops triggers, procedures, functions and views that use each other', async (ctx) => {
+		if (browser) ctx.skip();
+		const items = firebirdTable('psql_items', { id: integer('id').primaryKey(), qty: integer('qty') });
+		const fn = firebirdFunction('psql_double', { input: { x: 'integer' }, returns: 'integer', body: 'begin return x * 2; end' });
+		const base = firebirdProcedure('psql_base', { output: { id: 'integer' }, body: 'begin for select id from psql_items into :id do suspend; end' });
+		const caller = firebirdProcedure('psql_caller', { output: { id: 'integer' }, body: 'begin for select id from psql_base into :id do suspend; end' });
+		const view = firebirdView('psql_view', { id: integer('id') }).as(sql`select id from psql_base`);
+		const trigger = firebirdTrigger('psql_items_bi', { table: items, timing: 'before', events: 'insert', body: 'begin new.qty = psql_double(new.qty); end' });
+		const before = await introspect(query);
+		const extra = fromSchema({ items, fn, base, caller, view, trigger });
+		const merge = (s: FirebirdSnapshot, e: FirebirdSnapshot): FirebirdSnapshot => ({
+			...s,
+			tables: { ...s.tables, ...e.tables },
+			views: { ...s.views, ...e.views },
+			triggers: { ...s.triggers, ...e.triggers },
+			procedures: { ...s.procedures, ...e.procedures },
+			functions: { ...s.functions, ...e.functions },
+		});
+		const created = diffSnapshots(before.snapshot, merge(before.snapshot, extra)).statements;
+		// PSQL_CALLER and the view read PSQL_BASE: it is declared (empty) first, its body comes after the view
+		expect(created.filter((x) => /PSQL_BASE"\n/.test(x)).map((x) => x.split('\n')[0])).toEqual([
+			'CREATE PROCEDURE "PSQL_BASE"',
+			'CREATE OR ALTER PROCEDURE "PSQL_BASE"',
+		]);
+		await apply(created);
+		await query('insert into psql_items (id, qty) values (1, 21)');
+		expect(await query('select qty from psql_items')).toEqual([{ QTY: 42 }]);
+
+		const { statements, warnings } = diffSnapshots((await introspect(query)).snapshot, before.snapshot);
+		expect(warnings.join('\n')).toMatch(/Drops procedure PSQL_BASE, procedure PSQL_CALLER, function PSQL_DOUBLE|Drops .*PSQL_DOUBLE/);
+		await apply(statements);
+		const after = await introspect(query);
+		expect(Object.keys(after.snapshot.procedures!).filter((k) => k.startsWith('PSQL'))).toEqual([]);
+		expect(Object.keys(after.snapshot.functions!).filter((k) => k.startsWith('PSQL'))).toEqual([]);
+		expect(after.snapshot.tables.PSQL_ITEMS).toBeUndefined();
 	});
 
 	it('renames columns used by keys, foreign keys, checks and computed columns', async (ctx) => {
@@ -389,10 +485,18 @@ describe('kit: generate, apply, introspect', () => {
 		}, (t) => [index('orders_customer_idx').on(t.customerId)]);
 		const orderIds = sales.sequence('order_ids', { increment: 5 });
 		const bigOrders = sales.view('big_orders').as((qb) => qb.select({ id: orders.id, total: orders.total }).from(orders).where(sql`${orders.total} > 100`));
+		const ordersBi = firebirdTrigger('orders_bi', { table: orders, timing: 'before', events: 'insert', body: 'begin if (new.total is null) then new.total = 0; end' });
+		const orderCount = firebirdProcedure('order_count', {
+			schema: sales,
+			input: { min_total: 'integer' },
+			output: { n: 'integer' },
+			body: 'begin select count(*) from sales.orders where total >= :min_total into :n; suspend; end',
+		});
+		const half = firebirdFunction('half', { schema: 'sales', input: { x: 'integer' }, returns: 'integer', body: 'begin return x / 2; end' });
 		const base = await introspect(query);
-		const next = fromSchema({ sales, customers, orders, orderIds, bigOrders });
+		const next = fromSchema({ sales, customers, orders, orderIds, bigOrders, ordersBi, orderCount, half });
 		// keep the objects from the earlier tests out of this diff
-		const prev = { ...base.snapshot, tables: {}, sequences: {}, views: {} };
+		const prev = { ...base.snapshot, tables: {}, sequences: {}, views: {}, triggers: {}, procedures: {}, functions: {} };
 		const { statements } = diffSnapshots(prev, next);
 		await apply(statements);
 		const after = await introspect(query);
@@ -401,11 +505,17 @@ describe('kit: generate, apply, introspect', () => {
 		expect(after.snapshot.tables['SALES.CUSTOMERS']).toEqual(next.tables['SALES.CUSTOMERS']);
 		expect(after.snapshot.sequences!['SALES.ORDER_IDS']).toEqual({ name: 'ORDER_IDS', schema: 'SALES', increment: 5 });
 		expect(after.snapshot.views!['SALES.BIG_ORDERS']).toMatchObject(next.views!['SALES.BIG_ORDERS']!);
+		expect(after.snapshot.triggers!['SALES.ORDERS_BI']).toEqual(next.triggers!['SALES.ORDERS_BI']);
+		expect(after.snapshot.procedures!['SALES.ORDER_COUNT']).toEqual(next.procedures!['SALES.ORDER_COUNT']);
+		expect(after.snapshot.functions!['SALES.HALF']).toEqual(next.functions!['SALES.HALF']);
 		const db = drizzle(attachment);
 		await db.insert(orders).values({ id: 1, total: '250' });
 		expect(await db.select({ id: bigOrders.id }).from(bigOrders)).toEqual([{ id: 1 }]);
 		const [row] = (await db.execute(sql`select ${nextValue(orderIds)} as v from rdb$database`)).rows as { V: number }[];
 		expect(row!.V).toBe(1);
+		await db.insert(orders).values({ id: 2 }); // the trigger sets total to 0
+		expect((await db.execute(selectProcedure(orderCount, 0))).rows).toEqual([{ N: 2 }]);
+		expect((await db.execute(sql`select ${callFunction(half, 10)} as h from rdb$database`)).rows).toEqual([{ H: 5 }]);
 	});
 });
 
@@ -548,6 +658,10 @@ describe('kit: push', () => {
 				expect((await push({ ...config, ...filter }, { base: dir })).statements).toEqual([]);
 			}
 			expect(await db.queryAsync('select count(*) as N from legacy_log')).toEqual([{ N: 0 }]);
+
+			// a trigger made by hand: push leaves triggers alone while the schema declares none
+			await db.queryAsync(`create trigger notes_bi for notes before insert as begin new.text_body = trim(new.text_body); end`);
+			expect((await push({ ...config, tablesFilter: '!legacy_*' }, { base: dir })).statements).toEqual([]);
 		} finally {
 			await db.dropAsync();
 		}

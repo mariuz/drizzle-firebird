@@ -1,7 +1,13 @@
 import {
 	emptySnapshot,
+	psql,
 	tableKey,
+	triggerEvents,
+	type FirebirdFunctionSnapshot,
+	type FirebirdParameterSnapshot,
+	type FirebirdProcedureSnapshot,
 	type FirebirdReferentialAction,
+	type FirebirdTriggerSnapshot,
 	type FirebirdSnapshot,
 	type FirebirdSequenceSnapshot,
 	type FirebirdTableSnapshot,
@@ -330,7 +336,140 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 		};
 	}
 
+	/* ---- triggers ---- */
+	for (const r of await query(
+		`select trim(t.rdb$trigger_name) as NAME, trim(t.rdb$relation_name) as RELATION_NAME, t.rdb$trigger_type as TRIGGER_TYPE,
+		        t.rdb$trigger_sequence as TRIGGER_POSITION, t.rdb$trigger_inactive as INACTIVE, t.rdb$trigger_source as SOURCE${s('t')}
+		 from rdb$triggers t
+		 where coalesce(t.rdb$system_flag, 0) = 0 and t.rdb$relation_name is not null
+		   and not exists (select 1 from rdb$check_constraints c where c.rdb$trigger_name = t.rdb$trigger_name)
+		 order by t.rdb$relation_name, t.rdb$trigger_name`,
+	)) {
+		const name = str(r.NAME)!;
+		const table = tableOf(r);
+		if (exclude.has(name) || exclude.has(str(r.RELATION_NAME)!)) continue;
+		if (!table) {
+			if (views.has(k(r, r.RELATION_NAME))) warnings.push(`trigger ${name} is on view ${str(r.RELATION_NAME)}: triggers on views are not read`);
+			continue;
+		}
+		const type = num(r.TRIGGER_TYPE)!;
+		const source = str(r.SOURCE);
+		if (!source) {
+			warnings.push(`trigger ${name}: its source is not stored; left out`);
+			continue;
+		}
+		// Firebird's encoding: bit 0 of (type - 1) is the phase, then 2 bits per action slot
+		const events = [1, 2, 3]
+			.map((slot) => ((type + 1) >> (slot * 2 - 1)) & 3)
+			.filter(Boolean)
+			.map((a) => (['insert', 'update', 'delete'] as const)[a - 1]!);
+		const trigger: FirebirdTriggerSnapshot = {
+			name,
+			...(table.schema ? { schema: table.schema } : {}),
+			table: table.name,
+			timing: ((type - 1) & 1) === 0 ? 'before' : 'after',
+			events: triggerEvents(events),
+			position: num(r.TRIGGER_POSITION) ?? 0,
+			active: num(r.INACTIVE) !== 1,
+			body: psql(source.replace(/^\s*as\b/i, '')),
+		};
+		snapshot.triggers![tableKey(trigger)] = trigger;
+	}
+
+	/* ---- procedures and functions ---- */
+	const parameter = (r: Record<string, unknown>, routine: string): FirebirdParameterSnapshot => {
+		const name = str(r.NAME) ?? '';
+		const source = str(r.FIELD_SOURCE) ?? '';
+		if (!source.startsWith('RDB$')) warnings.push(`${routine}: parameter ${name} has domain ${source}; read as its type`);
+		const def = str(r.DEFAULT_SOURCE)?.replace(/^(=|default\b)\s*/i, '').trim();
+		return {
+			name,
+			type: fieldType(r, (id) => charsets.get(id), defaultCharset),
+			...(num(r.NULL_FLAG) === 1 ? { notNull: true } : {}),
+			...(def ? { default: def } : {}),
+		};
+	};
+	const fieldColumns = `f.rdb$field_type as FIELD_TYPE, f.rdb$field_sub_type as FIELD_SUB_TYPE, f.rdb$field_length as FIELD_LENGTH,
+		        f.rdb$field_precision as FIELD_PRECISION, f.rdb$field_scale as FIELD_SCALE, f.rdb$character_length as CHARLEN,
+		        f.rdb$character_set_id as CHARACTER_SET_ID`;
+	const fieldJoin = (alias: string) =>
+		`join rdb$fields f on f.rdb$field_name = ${alias}.rdb$field_source${schemas ? ` and f.rdb$schema_name = ${alias}.rdb$field_source_schema_name` : ''}`;
+	const routineSchema = (r: Record<string, unknown>) => {
+		const schema = schemaOf(r);
+		if (schema && !snapshot.schemas.includes(schema)) snapshot.schemas.push(schema);
+		return schema;
+	};
+
+	const procedures = new Map<string, FirebirdProcedureSnapshot>();
+	for (const r of await query(
+		`select trim(p.rdb$procedure_name) as NAME, p.rdb$procedure_source as SOURCE${s('p')}
+		 from rdb$procedures p where coalesce(p.rdb$system_flag, 0) = 0 and p.rdb$package_name is null order by p.rdb$procedure_name`,
+	)) {
+		const name = str(r.NAME)!;
+		if (exclude.has(name)) continue;
+		const source = str(r.SOURCE);
+		if (!source) {
+			warnings.push(`procedure ${name}: its source is not stored; left out`);
+			continue;
+		}
+		const schema = routineSchema(r);
+		procedures.set(k(r, name), { name, ...(schema ? { schema } : {}), input: [], output: [], body: psql(source) });
+	}
+	for (const r of await query(
+		`select trim(p.rdb$procedure_name) as ROUTINE, trim(p.rdb$parameter_name) as NAME, p.rdb$parameter_type as PARAMETER_TYPE,
+		        p.rdb$null_flag as NULL_FLAG, p.rdb$default_source as DEFAULT_SOURCE, trim(p.rdb$field_source) as FIELD_SOURCE, ${fieldColumns}${s('p')}
+		 from rdb$procedure_parameters p ${fieldJoin('p')}
+		 where p.rdb$package_name is null
+		 order by p.rdb$procedure_name, p.rdb$parameter_type, p.rdb$parameter_number`,
+	)) {
+		const procedure = procedures.get(k(r, r.ROUTINE));
+		if (!procedure) continue;
+		(num(r.PARAMETER_TYPE) === 1 ? procedure.output : procedure.input).push(parameter(r, `procedure ${procedure.name}`));
+	}
+
+	const functions = new Map<string, FirebirdFunctionSnapshot & { returnArgument: number }>();
+	for (const r of await query(
+		`select trim(f.rdb$function_name) as NAME, f.rdb$function_source as SOURCE, f.rdb$deterministic_flag as DETERMINISTIC_FLAG,
+		        f.rdb$return_argument as RETURN_ARGUMENT${s('f')}
+		 from rdb$functions f
+		 where coalesce(f.rdb$system_flag, 0) = 0 and f.rdb$package_name is null and coalesce(f.rdb$legacy_flag, 0) = 0
+		 order by f.rdb$function_name`,
+	)) {
+		const name = str(r.NAME)!;
+		if (exclude.has(name)) continue;
+		const source = str(r.SOURCE);
+		if (!source) {
+			warnings.push(`function ${name}: its source is not stored; left out`);
+			continue;
+		}
+		const schema = routineSchema(r);
+		functions.set(k(r, name), {
+			name,
+			...(schema ? { schema } : {}),
+			input: [],
+			returns: '',
+			...(num(r.DETERMINISTIC_FLAG) === 1 ? { deterministic: true } : {}),
+			body: psql(source),
+			returnArgument: num(r.RETURN_ARGUMENT) ?? 0,
+		});
+	}
+	for (const r of await query(
+		`select trim(a.rdb$function_name) as ROUTINE, trim(a.rdb$argument_name) as NAME, a.rdb$argument_position as ARGUMENT_POSITION,
+		        a.rdb$null_flag as NULL_FLAG, a.rdb$default_source as DEFAULT_SOURCE, trim(a.rdb$field_source) as FIELD_SOURCE, ${fieldColumns}${s('a')}
+		 from rdb$function_arguments a ${fieldJoin('a')}
+		 where a.rdb$package_name is null
+		 order by a.rdb$function_name, a.rdb$argument_position`,
+	)) {
+		const fn = functions.get(k(r, r.ROUTINE));
+		if (!fn) continue;
+		const p = parameter(r, `function ${fn.name}`);
+		if (num(r.ARGUMENT_POSITION) === fn.returnArgument) fn.returns = p.type;
+		else fn.input.push(p);
+	}
+
 	for (const table of tables.values()) snapshot.tables[tableKey(table)] = table;
 	for (const view of views.values()) snapshot.views![tableKey(view)] = view;
+	for (const procedure of procedures.values()) snapshot.procedures![tableKey(procedure)] = procedure;
+	for (const { returnArgument: _, ...fn } of functions.values()) snapshot.functions![tableKey(fn)] = fn;
 	return { snapshot, major, warnings };
 }

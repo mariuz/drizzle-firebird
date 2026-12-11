@@ -15,7 +15,28 @@ export { containing, ilike, notIlike, startingWith } from './expressions.js';
 export { excluded, FirebirdInsertBase, FirebirdInsertBuilder } from './insert.js';
 export type { FirebirdUpsertConfig } from './insert.js';
 export { firebirdCastType } from './dialect.js';
-export { firebirdSchema, firebirdSequence, firebirdView, nextValue } from './schema.js';
+export {
+	callFunction,
+	executeProcedure,
+	firebirdFunction,
+	firebirdProcedure,
+	firebirdSchema,
+	firebirdSequence,
+	firebirdTrigger,
+	firebirdView,
+	FirebirdFunction,
+	FirebirdProcedure,
+	FirebirdTrigger,
+	nextValue,
+	selectProcedure,
+} from './schema.js';
+export type {
+	FirebirdFunctionConfig,
+	FirebirdParameter,
+	FirebirdProcedureConfig,
+	FirebirdTriggerConfig,
+	FirebirdTriggerEvent,
+} from './schema.js';
 
 // Schema building blocks that work unchanged on Firebird.
 export {

@@ -1,5 +1,5 @@
-import { is } from 'drizzle-orm/entity';
-import { PgSchema, PgSequence, pgSequence, pgView, QueryBuilder, ViewBuilder } from 'drizzle-orm/pg-core';
+import { entityKind, is } from 'drizzle-orm/entity';
+import { PgSchema, PgSequence, pgSequence, PgTable, pgView, QueryBuilder, ViewBuilder } from 'drizzle-orm/pg-core';
 import { sql, type SQL } from 'drizzle-orm/sql';
 import { FirebirdDialect } from './dialect.js';
 
@@ -64,4 +64,145 @@ export function nextValue(sequence: PgSequence): SQL<number> {
 	if (!is(sequence, PgSequence)) throw new TypeError('drizzle-firebird: nextValue() takes a sequence from firebirdSequence()');
 	const name = sequence.schema ? sql`${sql.identifier(sequence.schema)}.${sql.identifier(sequence.seqName!)}` : sql.identifier(sequence.seqName!);
 	return sql<number>`next value for ${name}`.mapWith(Number);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Triggers, procedures and functions                                 */
+/* ------------------------------------------------------------------ */
+
+export type FirebirdTriggerEvent = 'insert' | 'update' | 'delete';
+
+export interface FirebirdTriggerConfig {
+	/** The table the trigger is on (its schema is the trigger's). */
+	table: PgTable;
+	timing: 'before' | 'after';
+	/** One event, or several (`['insert', 'update']`): a multi-action trigger. */
+	events: FirebirdTriggerEvent | FirebirdTriggerEvent[];
+	/** POSITION: the order among the table's triggers of the same timing. Default 0. */
+	position?: number;
+	/** INACTIVE when false. Default true. */
+	active?: boolean;
+	/** The PSQL after `AS`: optional declarations, then `begin … end`. */
+	body: string | SQL;
+}
+
+/** A table trigger: see firebirdTrigger(). */
+export class FirebirdTrigger {
+	static readonly [entityKind]: string = 'FirebirdTrigger';
+	constructor(
+		readonly name: string,
+		readonly config: FirebirdTriggerConfig,
+	) {}
+}
+
+/**
+ * A table trigger, created and kept up to date by the kit (`generate`, `push`):
+ *
+ * ```ts
+ * export const usersBiu = firebirdTrigger('users_biu', {
+ *   table: users, timing: 'before', events: ['insert', 'update'],
+ *   body: 'begin new.email = lower(new.email); end',
+ * });
+ * ```
+ */
+export function firebirdTrigger(name: string, config: FirebirdTriggerConfig): FirebirdTrigger {
+	return new FirebirdTrigger(name, config);
+}
+
+/** A parameter: its type (`'integer'`, `'varchar(20)'`, …), or the type with `notNull` and a default. */
+export type FirebirdParameter = string | { type: string; notNull?: boolean; default?: string | number | boolean | null | SQL };
+
+interface FirebirdRoutineConfig {
+	/** Firebird 6 schema: a firebirdSchema() or its name. */
+	schema?: PgSchema | string;
+	/** Input parameters, in order. */
+	input?: Record<string, FirebirdParameter>;
+	/** The PSQL after `AS`: optional declarations, then `begin … end`. */
+	body: string | SQL;
+}
+
+export interface FirebirdProcedureConfig extends FirebirdRoutineConfig {
+	/** Output parameters (RETURNS), in order. */
+	output?: Record<string, FirebirdParameter>;
+}
+
+export interface FirebirdFunctionConfig extends FirebirdRoutineConfig {
+	/** The return type. */
+	returns: string;
+	deterministic?: boolean;
+}
+
+/** A stored procedure: see firebirdProcedure(). */
+export class FirebirdProcedure {
+	static readonly [entityKind]: string = 'FirebirdProcedure';
+	constructor(
+		readonly name: string,
+		readonly config: FirebirdProcedureConfig,
+	) {}
+}
+
+/** A PSQL function (Firebird 3+): see firebirdFunction(). */
+export class FirebirdFunction {
+	static readonly [entityKind]: string = 'FirebirdFunction';
+	constructor(
+		readonly name: string,
+		readonly config: FirebirdFunctionConfig,
+	) {}
+}
+
+/**
+ * A stored procedure, created and kept up to date by the kit. Run it with
+ * executeProcedure(), or select from it (one with `suspend`) with selectProcedure():
+ *
+ * ```ts
+ * export const addOne = firebirdProcedure('add_one', {
+ *   input: { x: 'integer' }, output: { y: 'integer' },
+ *   body: 'begin y = x + 1; suspend; end',
+ * });
+ * const rows = await db.execute(selectProcedure(addOne, 41)); // [{ Y: 42 }]
+ * ```
+ */
+export function firebirdProcedure(name: string, config: FirebirdProcedureConfig): FirebirdProcedure {
+	return new FirebirdProcedure(name, config);
+}
+
+/**
+ * A PSQL function (Firebird 3+), created and kept up to date by the kit.
+ * Call it in queries with callFunction():
+ *
+ * ```ts
+ * export const twice = firebirdFunction('twice', { input: { x: 'integer' }, returns: 'bigint', body: 'begin return x * 2; end' });
+ * await db.select({ doubled: callFunction(twice, users.id) }).from(users);
+ * ```
+ */
+export function firebirdFunction(name: string, config: FirebirdFunctionConfig): FirebirdFunction {
+	return new FirebirdFunction(name, config);
+}
+
+function routineName(routine: FirebirdProcedure | FirebirdFunction): SQL {
+	const schema = routine.config.schema;
+	const schemaName = schema === undefined ? undefined : typeof schema === 'string' ? schema : schema.schemaName;
+	return schemaName ? sql`${sql.identifier(schemaName)}.${sql.identifier(routine.name)}` : sql`${sql.identifier(routine.name)}`;
+}
+
+function argumentList(args: unknown[]): SQL {
+	return args.length ? sql`(${sql.join(args.map((a) => sql`${a}`), sql`, `)})` : sql``;
+}
+
+/** `EXECUTE PROCEDURE p(…)`: run with db.execute(); the result holds the output parameters. */
+export function executeProcedure(procedure: FirebirdProcedure, ...args: unknown[]): SQL {
+	if (!is(procedure, FirebirdProcedure)) throw new TypeError('drizzle-firebird: executeProcedure() takes a procedure from firebirdProcedure()');
+	return sql`execute procedure ${routineName(procedure)}${argumentList(args)}`;
+}
+
+/** `SELECT * FROM p(…)`, for a selectable procedure (one with `suspend`): run with db.execute(). */
+export function selectProcedure(procedure: FirebirdProcedure, ...args: unknown[]): SQL {
+	if (!is(procedure, FirebirdProcedure)) throw new TypeError('drizzle-firebird: selectProcedure() takes a procedure from firebirdProcedure()');
+	return sql`select * from ${routineName(procedure)}${argumentList(args)}`;
+}
+
+/** A call of a PSQL function, for use in queries: `callFunction(twice, users.id)`. */
+export function callFunction<T = unknown>(fn: FirebirdFunction, ...args: unknown[]): SQL<T> {
+	if (!is(fn, FirebirdFunction)) throw new TypeError('drizzle-firebird: callFunction() takes a function from firebirdFunction()');
+	return sql<T>`${routineName(fn)}(${sql.join(args.map((a) => sql`${a}`), sql`, `)})`;
 }

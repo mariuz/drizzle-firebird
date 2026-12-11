@@ -3,6 +3,7 @@ import {
 	shortName,
 	tableKey,
 	type FirebirdColumnSnapshot,
+	type FirebirdParameterSnapshot,
 	type FirebirdSnapshot,
 	type FirebirdTableSnapshot,
 } from './snapshot.js';
@@ -261,6 +262,74 @@ export function generateSchemaSource(snapshot: FirebirdSnapshot, options: Firebi
 		blocks.push(
 			`export const ${v} = ${factory}(${str(nameOf(view.name))}, {\n${columnLines.join('\n')}\n}).as(sql\`${tpl(view.definition)}\`);`,
 		);
+	}
+
+	const key = (name: string) => (SIMPLE_IDENTIFIER.test(name) && !RESERVED.has(name) ? name : str(name));
+	const parameterValue = (p: FirebirdParameterSnapshot) => {
+		const type = str(p.type.toLowerCase());
+		if (!p.notNull && p.default === undefined) return type;
+		const parts = [`type: ${type}`];
+		if (p.notNull) parts.push('notNull: true');
+		if (p.default !== undefined) {
+			const d = p.default;
+			const quoted = /^'((?:[^']|'')*)'$/s.exec(d);
+			let value: string;
+			if (quoted) value = str(quoted[1]!.replace(/''/g, "'"));
+			else if (/^-?\d+(\.\d+)?$/.test(d) && String(Number(d)) === d) value = d;
+			else if (/^(TRUE|FALSE|NULL)$/i.test(d)) value = d.toLowerCase();
+			else {
+				usesSql = true;
+				value = `sql\`${tpl(d)}\``;
+			}
+			parts.push(`default: ${value}`);
+		}
+		return `{ ${parts.join(', ')} }`;
+	};
+	const parameters = (list: FirebirdParameterSnapshot[]) =>
+		`{ ${list.map((p) => `${key(nameOf(p.name))}: ${parameterValue(p)}`).join(', ')} }`;
+	const body = (text: string) => `\`${tpl(text)}\``;
+	const schemaOption = (schema: string | undefined) => (schema ? [`schema: ${schemaVars.get(schema)}`] : []);
+
+	for (const fn of Object.values(snapshot.functions ?? {})) {
+		imports.add('firebirdFunction');
+		const options = [
+			...schemaOption(fn.schema),
+			...(fn.input.length ? [`input: ${parameters(fn.input)}`] : []),
+			`returns: ${str(fn.returns.toLowerCase())}`,
+			...(fn.deterministic ? ['deterministic: true'] : []),
+			`body: ${body(fn.body)}`,
+		];
+		blocks.push(`export const ${unique(camel(fn.name), vars)} = firebirdFunction(${str(nameOf(fn.name))}, {\n\t${options.join(',\n\t')},\n});`);
+	}
+	for (const procedure of Object.values(snapshot.procedures ?? {})) {
+		imports.add('firebirdProcedure');
+		const options = [
+			...schemaOption(procedure.schema),
+			...(procedure.input.length ? [`input: ${parameters(procedure.input)}`] : []),
+			...(procedure.output.length ? [`output: ${parameters(procedure.output)}`] : []),
+			`body: ${body(procedure.body)}`,
+		];
+		blocks.push(
+			`export const ${unique(camel(procedure.name), vars)} = firebirdProcedure(${str(nameOf(procedure.name))}, {\n\t${options.join(',\n\t')},\n});`,
+		);
+	}
+	for (const trigger of Object.values(snapshot.triggers ?? {})) {
+		const tableVar = tableVars.get(tableKey({ name: trigger.table, schema: trigger.schema }));
+		if (!tableVar) {
+			warnings.push(`trigger ${tableKey(trigger)} is on ${trigger.table}, which was not pulled; left out`);
+			continue;
+		}
+		imports.add('firebirdTrigger');
+		const events = trigger.events.length === 1 ? str(trigger.events[0]!) : `[${trigger.events.map(str).join(', ')}]`;
+		const options = [
+			`table: ${tableVar}`,
+			`timing: ${str(trigger.timing)}`,
+			`events: ${events}`,
+			...(trigger.position ? [`position: ${trigger.position}`] : []),
+			...(trigger.active ? [] : ['active: false']),
+			`body: ${body(trigger.body)}`,
+		];
+		blocks.push(`export const ${unique(camel(trigger.name), vars)} = firebirdTrigger(${str(nameOf(trigger.name))}, {\n\t${options.join(',\n\t')},\n});`);
 	}
 
 	if (unreachable.size) {

@@ -13,6 +13,7 @@ import {
 import { SQL } from 'drizzle-orm/sql';
 import { FirebirdDialect, type FirebirdIdentifierCase } from '../dialect.js';
 import type { Casing } from 'drizzle-orm/utils';
+import { FirebirdFunction, FirebirdProcedure, FirebirdTrigger, type FirebirdParameter } from '../schema.js';
 
 /*
  * A snapshot is the database structure drizzle-firebird manages, in
@@ -103,6 +104,49 @@ export interface FirebirdViewSnapshot {
 	columns?: Record<string, { name: string; type: string }>;
 }
 
+export type FirebirdTriggerEvent = 'insert' | 'update' | 'delete';
+
+export interface FirebirdTriggerSnapshot {
+	name: string;
+	/** Firebird 6: the schema of the trigger and its table. */
+	schema?: string;
+	table: string;
+	timing: 'before' | 'after';
+	/** In the order insert, update, delete. */
+	events: FirebirdTriggerEvent[];
+	position: number;
+	active: boolean;
+	/** The PSQL after `AS`. */
+	body: string;
+}
+
+export interface FirebirdParameterSnapshot {
+	name: string;
+	type: string;
+	notNull?: boolean;
+	/** The default, as SQL. */
+	default?: string;
+}
+
+export interface FirebirdProcedureSnapshot {
+	name: string;
+	schema?: string;
+	input: FirebirdParameterSnapshot[];
+	output: FirebirdParameterSnapshot[];
+	/** The PSQL after `AS`. */
+	body: string;
+}
+
+export interface FirebirdFunctionSnapshot {
+	name: string;
+	schema?: string;
+	input: FirebirdParameterSnapshot[];
+	returns: string;
+	deterministic?: boolean;
+	/** The PSQL after `AS`. */
+	body: string;
+}
+
 export interface FirebirdSnapshot {
 	version: '1';
 	dialect: 'firebird';
@@ -115,6 +159,26 @@ export interface FirebirdSnapshot {
 	sequences?: Record<string, FirebirdSequenceSnapshot>;
 	/** Absent in snapshots written before drizzle-firebird 0.11. */
 	views?: Record<string, FirebirdViewSnapshot>;
+	/** Absent in snapshots written before drizzle-firebird 0.12. */
+	triggers?: Record<string, FirebirdTriggerSnapshot>;
+	/** Absent in snapshots written before drizzle-firebird 0.12. */
+	procedures?: Record<string, FirebirdProcedureSnapshot>;
+	/** Absent in snapshots written before drizzle-firebird 0.12. */
+	functions?: Record<string, FirebirdFunctionSnapshot>;
+}
+
+const EVENTS: FirebirdTriggerEvent[] = ['insert', 'update', 'delete'];
+
+/** Trigger events in their canonical order, without repeats. */
+export function triggerEvents(events: readonly string[]): FirebirdTriggerEvent[] {
+	for (const e of events) if (!EVENTS.includes(e as FirebirdTriggerEvent)) throw new Error(`drizzle-firebird kit: unknown trigger event ${e}`);
+	return EVENTS.filter((e) => events.includes(e));
+}
+
+/** PSQL as compared and stored: line endings normalized, trimmed, no final `;`. */
+export function psql(body: string): string {
+	// Firebird keeps the source without a final `;`
+	return body.replace(/\r\n?/g, '\n').trim().replace(/;\s*$/, '').trimEnd();
 }
 
 export const EMPTY_SNAPSHOT_ID = '00000000-0000-0000-0000-000000000000';
@@ -133,11 +197,11 @@ export function normalizeSnapshot(raw: unknown, where = 'snapshot'): FirebirdSna
 	if (Number(s.version) > Number(SNAPSHOT_VERSION)) {
 		throw new Error(`drizzle-firebird kit: ${where} has format ${s.version}, newer than this drizzle-firebird reads (${SNAPSHOT_VERSION}): upgrade drizzle-firebird`);
 	}
-	return { ...s, version: SNAPSHOT_VERSION, schemas: s.schemas ?? [], tables: s.tables ?? {}, sequences: s.sequences ?? {}, views: s.views ?? {} } as FirebirdSnapshot;
+	return { ...s, version: SNAPSHOT_VERSION, schemas: s.schemas ?? [], tables: s.tables ?? {}, sequences: s.sequences ?? {}, views: s.views ?? {}, triggers: s.triggers ?? {}, procedures: s.procedures ?? {}, functions: s.functions ?? {} } as FirebirdSnapshot;
 }
 
 export function emptySnapshot(): FirebirdSnapshot {
-	return { version: SNAPSHOT_VERSION, dialect: 'firebird', id: EMPTY_SNAPSHOT_ID, prevId: '', schemas: [], tables: {}, sequences: {}, views: {} };
+	return { version: SNAPSHOT_VERSION, dialect: 'firebird', id: EMPTY_SNAPSHOT_ID, prevId: '', schemas: [], tables: {}, sequences: {}, views: {}, triggers: {}, procedures: {}, functions: {} };
 }
 
 export function tableKey(table: { name: string; schema?: string }): string {
@@ -312,6 +376,26 @@ export function fromSchema(modules: Record<string, unknown> | Array<Record<strin
 	const snapshot = emptySnapshot();
 	const sequences = snapshot.sequences!;
 	const views = snapshot.views!;
+	const triggers: FirebirdTrigger[] = [];
+	const body = (value: string | SQL) => psql(is(value, SQL) ? dialect.sqlToQuery(new SQL(value.queryChunks).inlineParams()).sql : value);
+	const parameters = (params: Record<string, FirebirdParameter> | undefined, where: string): FirebirdParameterSnapshot[] =>
+		Object.entries(params ?? {}).map(([key, p]) => {
+			const { type, notNull, default: def } = typeof p === 'string' ? { type: p, notNull: false, default: undefined } : p;
+			return {
+				name: stored(key),
+				type: canonicalType(type, `${where}.${key}`),
+				...(notNull ? { notNull: true } : {}),
+				...(def !== undefined ? { default: is(def, SQL) ? render(def) : literal(def) } : {}),
+			};
+		});
+	const routine = (kind: string, value: FirebirdProcedure | FirebirdFunction) => {
+		const schemaOption = value.config.schema;
+		const schema = storedSchema(typeof schemaOption === 'string' || schemaOption === undefined ? schemaOption : schemaOption.schemaName);
+		addSchema(schema);
+		const name = stored(value.name);
+		const where = `${kind} ${schema ? `${schema}.` : ''}${name}`;
+		return { name, schema, where, input: parameters(value.config.input, where), body: body(value.config.body) };
+	};
 	const addSchema = (schema: string | undefined) => {
 		if (schema && !snapshot.schemas.includes(schema)) snapshot.schemas.push(schema);
 	};
@@ -323,6 +407,37 @@ export function fromSchema(modules: Record<string, unknown> | Array<Record<strin
 			if (is(value, PgSchema)) {
 				const name = storedSchema(value.schemaName);
 				if (name && !snapshot.schemas.includes(name)) snapshot.schemas.push(name);
+				continue;
+			}
+			if (is(value, FirebirdTrigger)) {
+				triggers.push(value); // after the tables, whose names it needs
+				continue;
+			}
+			if (is(value, FirebirdProcedure)) {
+				const { where, ...r } = routine('procedure', value);
+				const procedure: FirebirdProcedureSnapshot = {
+					name: r.name,
+					...(r.schema ? { schema: r.schema } : {}),
+					input: r.input,
+					output: parameters(value.config.output, where),
+					body: r.body,
+				};
+				if (snapshot.procedures![tableKey(procedure)]) throw new Error(`drizzle-firebird kit: ${where} is defined twice`);
+				snapshot.procedures![tableKey(procedure)] = procedure;
+				continue;
+			}
+			if (is(value, FirebirdFunction)) {
+				const { where, ...r } = routine('function', value);
+				const fn: FirebirdFunctionSnapshot = {
+					name: r.name,
+					...(r.schema ? { schema: r.schema } : {}),
+					input: r.input,
+					returns: canonicalType(value.config.returns, `${where} returns`),
+					...(value.config.deterministic ? { deterministic: true } : {}),
+					body: r.body,
+				};
+				if (snapshot.functions![tableKey(fn)]) throw new Error(`drizzle-firebird kit: ${where} is defined twice`);
+				snapshot.functions![tableKey(fn)] = fn;
 				continue;
 			}
 			if (is(value, PgSequence)) {
@@ -465,6 +580,29 @@ export function fromSchema(modules: Record<string, unknown> | Array<Record<strin
 			if (snapshot.tables[key]) throw new Error(`drizzle-firebird kit: table ${key} is defined twice`);
 			snapshot.tables[key] = table;
 		}
+	}
+	for (const trigger of triggers) {
+		const { table, timing, events, position, active, body: text } = trigger.config;
+		if (!is(table, PgTable)) throw new Error(`drizzle-firebird kit: trigger ${trigger.name}: table must be a table from firebirdTable()`);
+		const config = getTableConfig(table);
+		const schema = storedSchema(config.schema);
+		const name = stored(trigger.name);
+		const where = `trigger ${schema ? `${schema}.` : ''}${name}`;
+		if (timing !== 'before' && timing !== 'after') throw new Error(`drizzle-firebird kit: ${where}: timing must be 'before' or 'after'`);
+		const list = triggerEvents(Array.isArray(events) ? events : [events]);
+		if (!list.length) throw new Error(`drizzle-firebird kit: ${where} has no events`);
+		const snap: FirebirdTriggerSnapshot = {
+			name,
+			...(schema ? { schema } : {}),
+			table: stored(config.name),
+			timing,
+			events: list,
+			position: position ?? 0,
+			active: active ?? true,
+			body: body(text),
+		};
+		if (snapshot.triggers![tableKey(snap)]) throw new Error(`drizzle-firebird kit: ${where} is defined twice`);
+		snapshot.triggers![tableKey(snap)] = snap;
 	}
 	return snapshot;
 }

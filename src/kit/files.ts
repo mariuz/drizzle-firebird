@@ -26,8 +26,12 @@ export interface FirebirdJournal {
 
 export const BREAKPOINT = '\n--> statement-breakpoint\n';
 
-function journalPath(out: string) {
+export function journalPath(out: string): string {
 	return join(out, 'meta', '_journal.json');
+}
+
+export function snapshotPath(out: string, idx: number): string {
+	return join(out, 'meta', `${String(idx).padStart(4, '0')}_snapshot.json`);
 }
 
 export function readJournal(out: string): FirebirdJournal {
@@ -46,7 +50,7 @@ export function readJournal(out: string): FirebirdJournal {
 export function readLatestSnapshot(out: string): FirebirdSnapshot {
 	const last = readJournal(out).entries.at(-1);
 	if (!last) return emptySnapshot();
-	const path = join(out, 'meta', `${String(last.idx).padStart(4, '0')}_snapshot.json`);
+	const path = snapshotPath(out, last.idx);
 	if (!existsSync(path)) throw new Error(`drizzle-firebird kit: ${path} is missing; it holds the schema after migration ${last.tag}`);
 	return JSON.parse(readFileSync(path, 'utf8')) as FirebirdSnapshot;
 }
@@ -75,7 +79,7 @@ export function writeMigration(
 	const file = join(out, `${tag}.sql`);
 	const breakpoints = options.breakpoints ?? true;
 	writeFileSync(file, `${statements.join(breakpoints ? BREAKPOINT : '\n\n')}\n`);
-	writeFileSync(join(out, 'meta', `${String(idx).padStart(4, '0')}_snapshot.json`), `${JSON.stringify(snapshot, null, 2)}\n`);
+	writeFileSync(snapshotPath(out, idx), `${JSON.stringify(snapshot, null, 2)}\n`);
 	journal.entries.push({ idx, version: '1', when: Date.now(), tag, breakpoints });
 	writeFileSync(journalPath(out), `${JSON.stringify(journal, null, 2)}\n`);
 	return { tag, file, snapshot };

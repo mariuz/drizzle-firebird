@@ -3,8 +3,9 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Casing } from 'drizzle-orm/utils';
 import type { FirebirdIdentifierCase } from '../dialect.js';
+import type { FirebirdObjectFilter } from './filter.js';
 
-export interface FirebirdKitConfig {
+export interface FirebirdKitConfig extends FirebirdObjectFilter {
 	/** Schema module(s): files, or folders whose .ts / .js files are all read. */
 	schema: string | string[];
 	/** Migrations folder. Default `./drizzle`. */

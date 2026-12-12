@@ -85,6 +85,8 @@ function fieldType(f: Record<string, unknown>, charsetOf: (id: number) => string
 			return `CHAR(${num(f.CHARLEN) ?? num(f.FIELD_LENGTH)})${charset()}`;
 		case 37:
 			return `VARCHAR(${num(f.CHARLEN) ?? num(f.FIELD_LENGTH)})${charset()}`;
+		case 40:
+			return `CSTRING(${num(f.CHARLEN) ?? num(f.FIELD_LENGTH)})${charset()}`;
 		case 261:
 			return sub === 1 ? 'BLOB SUB_TYPE TEXT' : sub === 0 ? 'BLOB SUB_TYPE BINARY' : `BLOB SUB_TYPE ${sub}`;
 		default:
@@ -124,6 +126,11 @@ export interface FirebirdIntrospection {
 	/** Server major version. */
 	major: number;
 	warnings: string[];
+	/**
+	 * Legacy UDFs (`DECLARE EXTERNAL FUNCTION`), as declarations. Read only:
+	 * not in the snapshot, so generate and push leave them alone.
+	 */
+	externalFunctions: string[];
 }
 
 export async function introspect(query: FirebirdIntrospectionQuery, options: FirebirdIntrospectOptions = {}): Promise<FirebirdIntrospection> {
@@ -528,9 +535,57 @@ export async function introspect(query: FirebirdIntrospectionQuery, options: Fir
 		snapshot.packages![tableKey(pkg)] = pkg;
 	}
 
+	/* ---- legacy UDFs: read only ---- */
+	const externalFunctions: string[] = [];
+	const udfs = new Map<string, { name: string; schema?: string; module: string; entry: string; returnArgument: number; args: Record<string, unknown>[] }>();
+	for (const r of await query(
+		`select trim(f.rdb$function_name) as NAME, trim(f.rdb$module_name) as MODULE_NAME, trim(f.rdb$entrypoint) as ENTRYPOINT,
+		        f.rdb$return_argument as RETURN_ARGUMENT${s('f')}
+		 from rdb$functions f
+		 where coalesce(f.rdb$system_flag, 0) = 0 and f.rdb$legacy_flag = 1
+		 order by f.rdb$function_name`,
+	)) {
+		const name = str(r.NAME)!;
+		if (exclude.has(name)) continue;
+		const schema = schemaOf(r);
+		udfs.set(k(r, name), { name, ...(schema ? { schema } : {}), module: str(r.MODULE_NAME) ?? '', entry: str(r.ENTRYPOINT) ?? '', returnArgument: num(r.RETURN_ARGUMENT) ?? 0, args: [] });
+	}
+	if (udfs.size) {
+		for (const r of await query(
+			`select trim(a.rdb$function_name) as ROUTINE, a.rdb$argument_position as ARGUMENT_POSITION, a.rdb$mechanism as MECHANISM,
+			        ${fieldColumns.replace(/\bf\./g, 'a.')}${s('a')}
+			 from rdb$function_arguments a
+			 where a.rdb$package_name is null
+			 order by a.rdb$function_name, a.rdb$argument_position`,
+		)) {
+			udfs.get(k(r, r.ROUTINE))?.args.push(r);
+		}
+		const quote = (name: string) => `"${name.replace(/"/g, '""')}"`;
+		const literal = (text: string) => `'${text.replace(/'/g, "''")}'`;
+		const type = (a: Record<string, unknown>) => fieldType(a, (id) => charsets.get(id), defaultCharset);
+		// as isql's extract writes them: arguments by reference (1, the default), by descriptor (2), scalar array (4) or
+		// reference with null (5); the result also by value (0), and negative to be freed (FREE_IT)
+		const passing = (mechanism: number) => ({ 2: ' BY DESCRIPTOR', 4: ' BY SCALAR_ARRAY', 5: ' NULL' } as Record<number, string>)[mechanism] ?? '';
+		for (const udf of udfs.values()) {
+			const inputs = udf.args.filter((a) => udf.returnArgument !== 0 || num(a.ARGUMENT_POSITION) !== 0);
+			const result = udf.args.find((a) => num(a.ARGUMENT_POSITION) === 0);
+			const mechanism = num(result?.MECHANISM) ?? 1;
+			const returns =
+				udf.returnArgument !== 0
+					? `PARAMETER ${udf.returnArgument}`
+					: `${result ? type(result) : 'INTEGER'}${({ 0: ' BY VALUE', 2: ' BY DESCRIPTOR' } as Record<number, string>)[Math.abs(mechanism)] ?? ''}${mechanism < 0 ? ' FREE_IT' : ''}`;
+			externalFunctions.push(
+				`DECLARE EXTERNAL FUNCTION ${udf.schema ? `${quote(udf.schema)}.` : ''}${quote(udf.name)}` +
+					`${inputs.length ? `\n  ${inputs.map((a) => `${type(a)}${passing(num(a.MECHANISM) ?? 1)}`).join(',\n  ')}` : ''}` +
+					`\n  RETURNS ${returns}\n  ENTRY_POINT ${literal(udf.entry)} MODULE_NAME ${literal(udf.module)};`,
+			);
+			warnings.push(`legacy UDF ${udf.schema ? `${udf.schema}.` : ''}${udf.name} (${udf.module}): read only, written as a comment; generate and push leave it alone`);
+		}
+	}
+
 	for (const table of tables.values()) snapshot.tables[tableKey(table)] = table;
 	for (const view of views.values()) snapshot.views![tableKey(view)] = view;
 	for (const procedure of procedures.values()) snapshot.procedures![tableKey(procedure)] = procedure;
 	for (const { returnArgument: _, ...fn } of functions.values()) snapshot.functions![tableKey(fn)] = fn;
-	return { snapshot, major, warnings };
+	return { snapshot, major, warnings, externalFunctions };
 }

@@ -18,6 +18,8 @@ import {
 export interface FirebirdCodegenOptions {
 	/** As in drizzle(). With `'upper'` (default), upper-case names are written in lower case. */
 	identifierCase?: FirebirdIdentifierCase;
+	/** Legacy UDF declarations (from introspect()), written as a comment. */
+	externalFunctions?: string[];
 }
 
 const SIMPLE_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_$]*$/;
@@ -378,6 +380,19 @@ export function generateSchemaSource(snapshot: FirebirdSnapshot, options: Firebi
 			'',
 			'/** A column of a Firebird type drizzle-firebird has no builder for, kept as it is. */',
 			'const firebirdType = (dataType: string) => customType<{ data: unknown; driverData: unknown }>({ dataType: () => dataType });',
+		);
+	}
+	if (options.externalFunctions?.length) {
+		const lines = options.externalFunctions.join('\n\n').replace(/\*\//g, '*\\/').split('\n');
+		blocks.push(
+			[
+				'/*',
+				' * Legacy UDFs in the database. generate and push leave them alone; to declare',
+				' * them in another database, put these statements in a --custom migration.',
+				' *',
+				...lines.map((line) => (line ? ` * ${line}` : ' *')),
+				' */',
+			].join('\n'),
 		);
 	}
 	return { source: `${header.join('\n')}\n\n${blocks.join('\n\n')}\n`, warnings };

@@ -646,6 +646,46 @@ describe('kit: generate, apply, introspect', () => {
 		expect(() => fromSchema({ twice })).toThrow(/more than one sqlSecurity/);
 	});
 
+	it('reads legacy UDFs as declarations, and pull writes them as a comment', async (ctx) => {
+		if (browser) ctx.skip();
+		const declared = [
+			`declare external function udf_abs double precision returns double precision by value entry_point 'IB_UDF_abs' module_name 'ib_udf'`,
+			`declare external function udf_substr cstring(255), smallint, smallint returns cstring(255) free_it entry_point 'IB_UDF_substr' module_name 'ib_udf'`,
+			`declare external function udf_right varchar(100) by descriptor, smallint, varchar(100) returns parameter 3 entry_point 'right' module_name 'fbudf'`,
+			`declare external function udf_nvl integer null, integer returns integer by descriptor entry_point 'iNvl' module_name 'fbudf'`,
+		];
+		const names = ['UDF_ABS', 'UDF_NVL', 'UDF_RIGHT', 'UDF_SUBSTR'];
+		const dropAll = () => apply(names.map((n) => `DROP EXTERNAL FUNCTION "${n}";`));
+		const read = async () => {
+			const { externalFunctions, warnings, snapshot } = await introspect(query);
+			expect(Object.keys(snapshot.functions!).filter((k) => k.startsWith('UDF_'))).toEqual([]); // not managed
+			return { mine: externalFunctions.filter((d) => /"UDF_/.test(d)), warnings: warnings.filter((w) => w.includes('UDF_')) };
+		};
+		await apply(declared);
+		try {
+			const first = await read();
+			expect(first.mine.map((d) => d.split('\n')[0])).toEqual(names.map((n) => `DECLARE EXTERNAL FUNCTION "${n}"`));
+			const byName = (n: string) => first.mine.find((d) => d.includes(`"${n}"`))!;
+			expect(byName('UDF_ABS')).toMatch(/\n  DOUBLE PRECISION\n  RETURNS DOUBLE PRECISION BY VALUE\n  ENTRY_POINT 'IB_UDF_abs' MODULE_NAME 'ib_udf';$/);
+			expect(byName('UDF_SUBSTR')).toMatch(/CSTRING\(255\)[^\n]*,\n  SMALLINT,\n  SMALLINT\n  RETURNS CSTRING\(255\)[^\n]* FREE_IT\n/);
+			expect(byName('UDF_RIGHT')).toMatch(/VARCHAR\(100\)[^\n]* BY DESCRIPTOR,\n  SMALLINT,\n  VARCHAR\(100\)[^\n]*\n  RETURNS PARAMETER 3\n/);
+			expect(byName('UDF_NVL')).toMatch(/\n  INTEGER NULL,\n  INTEGER\n  RETURNS INTEGER BY DESCRIPTOR\n/);
+			expect(first.warnings).toHaveLength(4);
+			// the declarations read back declare the same functions
+			await dropAll();
+			await apply(first.mine);
+			expect((await read()).mine).toEqual(first.mine);
+			// pull writes them as a comment; the module still loads
+			const { snapshot, externalFunctions } = await introspect(query);
+			const { source } = generateSchemaSource(snapshot, { externalFunctions });
+			expect(source).toContain(' * Legacy UDFs in the database.');
+			expect(source).toContain(` * DECLARE EXTERNAL FUNCTION "UDF_ABS"\n *   DOUBLE PRECISION\n *   RETURNS DOUBLE PRECISION BY VALUE\n`);
+			await load(source);
+		} finally {
+			await dropAll().catch(() => undefined);
+		}
+	});
+
 	it('renames columns used by keys, foreign keys, checks and computed columns', async (ctx) => {
 		if (browser) ctx.skip();
 		const tables = (names: { id: string; code: string; k: string; parentId: string }) => {

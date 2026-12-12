@@ -250,7 +250,8 @@ await db.select({ doubled: callFunction(twice, users.id) }).from(users);
   - a routine that a new view or routine needs is declared with an empty body before the views and gets its body after them, as isql's extract does.
 
   A changed trigger or routine becomes `CREATE OR ALTER`.
-- **push** manages each kind (triggers, procedures, functions, packages) once the schema declares one of it. Until then it leaves the ones in the database alone, such as those made by `--custom` migrations. Legacy UDFs aren't read.
+- **push** manages each kind (triggers, procedures, functions, packages) once the schema declares one of it. Until then it leaves the ones in the database alone, such as those made by `--custom` migrations.
+- **Legacy UDFs** (`DECLARE EXTERNAL FUNCTION`) are read only: `pull` writes their declarations into the schema module as a comment (ready for a `--custom` migration) and says so in a warning; `generate` and `push` leave them alone. Call one with `` sql`udf_name(${x})` ``. Firebird 4+ disables UDFs unless `UdfAccess` is set in `firebird.conf`.
 
 ### Packages
 

@@ -171,8 +171,8 @@ export interface PullResult {
  */
 export async function pull(config: FirebirdKitConfig, options: { base?: string; file?: string } = {}): Promise<PullResult> {
 	const base = options.base ?? process.cwd();
-	const { snapshot, warnings } = await withAttachment(config, (db) => introspectDatabase(config, db));
-	const code = generateSchemaSource(snapshot, { identifierCase: config.identifierCase });
+	const { snapshot, warnings, externalFunctions } = await withAttachment(config, (db) => introspectDatabase(config, db));
+	const code = generateSchemaSource(snapshot, { identifierCase: config.identifierCase, externalFunctions });
 	const schema = Array.isArray(config.schema) ? config.schema[0] : config.schema;
 	const target = options.file
 		? resolve(base, options.file)

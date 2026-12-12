@@ -9,8 +9,8 @@ What drizzle-firebird plans next. Items come mostly from the README's [Limitatio
 - **0.12.2: values in select lists** cast to their types, so `select ?`, `name || ?` and `lower(?)` no longer fail with "Data type unknown".
 - **0.13.0: large integers.** pools drizzle-firebird creates, and the browser client, use `numericMode: 'safe'`, so `BIGINT` and `NUMERIC` values beyond 2^53 read exactly.
 - **0.13.0: SQL SECURITY.** `sqlSecurity: 'definer' | 'invoker'` on procedures, functions, packages and triggers (Firebird 4+), in `generate`, `push` and `pull`.
-- **Table SQL SECURITY** (unreleased): `sqlSecurity('definer' | 'invoker')` in a table's extra config (Firebird 4+), in `generate`, `push` and `pull`.
-- **Legacy UDFs in `pull`** (unreleased): their `DECLARE EXTERNAL FUNCTION` statements written into the schema module as a comment; `generate` and `push` leave them alone.
+- **0.14.0: table SQL SECURITY.** `sqlSecurity('definer' | 'invoker')` in a table's extra config (Firebird 4+), in `generate`, `push` and `pull`.
+- **0.14.0: legacy UDFs in `pull`.** their `DECLARE EXTERNAL FUNCTION` statements written into the schema module as a comment; `generate` and `push` leave them alone.
 
 ## Next
 
